@@ -1,0 +1,283 @@
+# Plan de Implementación Técnica: Proveedor Evolution API (`076`)
+
+**Branch**: `evolution` | **Date**: 2026-11-27 | **Spec**: [spec.md](./spec.md)  
+**Input**: Auditoría técnica del repositorio y especificación funcional de `076-proveedor-evolution`.
+
+---
+
+## Resumen Técnico
+
+Integrar **Evolution API v2** como proveedor alternativo del canal `whatsapp` dentro de Vocero CRM, coexistiendo con **WhatsApp Cloud API (Meta)** mediante una capa de abstracción de proveedor (`WhatsAppProvider = "meta" | "evolution"`). Se desplegará inicialmente sobre un servidor Evolution API compartido en Coolify, creando una instancia aislada por organización, cifrando credenciales en reposo, reutilizando los subsistemas existentes de ingesta, despacho, SSE, almacenamiento de medios (`MEDIA_DIR`/bucket) y webhooks durables (`webhook_event`).
+
+---
+
+## A. Contrato de Proveedores (Meta vs Evolution)
+
+### 1. Resolución del proveedor por organización
+En `src/server/whatsapp/provider.ts` se define la resolución determinista del proveedor de WhatsApp de una organización:
+
+```ts
+export type WhatsAppProviderKind = "meta" | "evolution";
+
+export type ResolvedWhatsAppConnection =
+  | { kind: "meta"; credentials: Credentials }
+  | { kind: "evolution"; credentials: EvolutionCredentials };
+```
+
+**Reglas de resolución**:
+1. Si `evolutionEnabled()` es `false`, siempre intenta resolver `meta_credentials` (cero impacto en instancias estándar).
+2. Si `evolutionEnabled()` es `true`:
+   - Se consultan `meta_credentials` y `evolution_credentials` para la `organizationId`.
+   - Una organización solo puede tener **un proveedor activo conectado** a la vez (validado al conectar en `PUT /api/settings/whatsapp` y `POST /api/settings/evolution/instance` devolviendo `409 provider_already_connected` si el otro proveedor sigue conectado).
+   - Se añade además la columna opcional `whatsapp_provider` (`"meta" | "evolution"`, default `"meta"`) o se resuelve por la conexión existente; usar `organization` o la propia presencia de fila única con bloqueo mutuo al guardar garantiza consistencia en BD.
+
+### 2. Interfaz de transporte unificada (`WhatsAppTransport`)
+Todas las operaciones de plataforma específicas de WhatsApp se abstraen detrás de una frontera única en `src/server/whatsapp/provider.ts`:
+
+| Operación del núcleo | Implementación Meta (`src/server/whatsapp/*`, `src/lib/meta/*`) | Implementación Evolution (`src/server/evolution/*`) |
+|---|---|---|
+| Enviar texto (+ cita opcional) | `POST /{phoneNumberId}/messages` (`type: "text"`) | `POST /message/sendText/{instanceName}` (`text`, `quoted`) |
+| Enviar media (imagen/video/doc/audio/voz) | `uploadGraphMedia` + `POST /{phoneNumberId}/messages` | `POST /message/sendMedia/{instanceName}` o `POST /message/sendWhatsAppAudio/{instanceName}` |
+| Enviar ubicación | `POST /{phoneNumberId}/messages` (`type: "location"`) | `POST /message/sendLocation/{instanceName}` |
+| Enviar contactos | `POST /{phoneNumberId}/messages` (`type: "contacts"`) | `POST /message/sendContact/{instanceName}` |
+| Enviar reacción / quitar reacción | `POST /{phoneNumberId}/messages` (`type: "reaction"`) | `POST /message/sendReaction/{instanceName}` |
+| Descargar media entrante | `GET /{mediaId}` → URL efímera → `fetch` con Bearer | `POST /chat/getBase64FromMediaMessage/{instanceName}` |
+| Marcar leído + escribiendo (`/api/bot/typing`) | `POST /{phoneNumberId}/messages` (`status: "read"`, `typing_indicator`) | `PUT /chat/markMessageAsRead/{instanceName}` + `POST /chat/sendPresence/{instanceName}` |
+| Estado de conexión | `GET /{phoneNumberId}?fields=display_phone_number,verified_name` | `GET /instance/connectionState/{instanceName}` |
+| Ventana de servicio | 24 h desde `lastInboundAt`, reapertura solo por plantilla | Sin ventana (`windowMs: null`), envío libre en todo momento |
+
+### 3. Capacidades dinámicas (`effectiveCapabilities`)
+Actualmente `src/server/channels/capabilities.ts` expone `CHANNEL_CAPABILITIES.whatsapp` con `windowMs: 24h`, `outsideWindow: "template"`. Para no duplicar lógica en `send.ts`, `queries.ts`, `red-de-seguridad.ts`, `bot/context` ni en la UI:
+- Se mantiene `CHANNEL_CAPABILITIES` intacto para compatibilidad con tests existentes.
+- Se introduce `capabilitiesForConnection(channel, providerKind)` (y `windowMsForConnection(channel, providerKind)`):
+  - Cuando `channel === "whatsapp"` y `providerKind === "evolution"`:
+    - `windowMs: null` (sin límite de 24 h).
+    - `outsideWindow: "none"` (no exige plantilla).
+    - `templatesSupported: false` (nuevo campo derivado en DTO de UI/conversación para ocultar plantillas cuando aplica).
+    - `maxTextChars: 4096`, `outboundMedia: true`, `structuredMessages: true`, `deliveryReceipts: true`, `quoteReplies: true`.
+- Consecuencia directa:
+  - `isWindowOpen(..., windowMs)` en `src/server/inbox/window.ts` ya retorna `true` automáticamente cuando `windowMs` es `Infinity` (`windowMs ?? Infinity`).
+  - `windowRemainingMs` ya retorna `Number.MAX_SAFE_INTEGER`.
+  - `StartConversation` (`src/components/contacts/start-conversation.tsx`) y `POST /api/contacts/[id]/start-conversation` podrán iniciar chat con un mensaje de texto libre sin exigir plantilla aprobada cuando el proveedor sea Evolution.
+
+---
+
+## B. Base de Datos y Migración Aditiva
+
+### 1. Nueva tabla `evolution_credentials`
+Definida en `src/lib/db/schema.ts` siguiendo las mismas convenciones de `meta_credentials`, `instagram_credentials` y `ai_credentials`:
+
+```ts
+export const evolutionCredentials = pgTable(
+  "evolution_credentials",
+  {
+    id: text("id").primaryKey(), // prefijo "ecred_" en src/lib/db/ids.ts
+    organizationId: text("organization_id")
+      .notNull()
+      .references(() => organization.id, { onDelete: "cascade" }),
+    /** Nombre único de la instancia en Evolution API (ej. vocero_<orgId>). */
+    instanceName: text("instance_name").notNull(),
+    /** UUID/ID interno devuelto por Evolution API al crear la instancia (opcional). */
+    instanceId: text("instance_id"),
+    /** Número conectado una vez escaneado el QR (ej. 5215512345678). */
+    phoneNumber: text("phone_number"),
+    /** Nombre del perfil de WhatsApp reportado por Evolution. */
+    profileName: text("profile_name"),
+    /** JID del dueño de la sesión (ej. 5215512345678@s.whatsapp.net). */
+    ownerJid: text("owner_jid"),
+    /**
+     * Token propio de la instancia devuelto por Evolution al crearla,
+     * cifrado en reposo con AES-256-GCM (src/lib/crypto/index.ts).
+     */
+    tokenCipher: text("token_cipher").notNull(),
+    tokenIv: text("token_iv").notNull(),
+    tokenTag: text("token_tag").notNull(),
+    /**
+     * Secreto único por instancia inyectado en `webhook.headers` al configurar
+     * Evolution, cifrado en reposo con AES-256-GCM.
+     */
+    webhookSecretCipher: text("webhook_secret_cipher").notNull(),
+    webhookSecretIv: text("webhook_secret_iv").notNull(),
+    webhookSecretTag: text("webhook_secret_tag").notNull(),
+    status: text("status", {
+      enum: ["disconnected", "connecting", "connected", "reconnect_required"],
+    })
+      .notNull()
+      .default("disconnected"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("evolution_credentials_org_uq").on(t.organizationId),
+    uniqueIndex("evolution_credentials_instance_uq").on(t.instanceName),
+  ]
+);
+```
+
+### 2. Cambios mínimos en tablas existentes (aditivos y compatibles)
+1. **`webhook_event.fuente`**: Ampliar el enum de `["whatsapp", "meta_instagram", "meta_messenger", "zernio"]` a `["whatsapp", "meta_instagram", "meta_messenger", "zernio", "evolution"]`.
+   - En PostgreSQL / Drizzle esto no altera datos existentes; el `check`/tipo texto sigue aceptando todos los valores previos.
+2. **`media_asset.payload`**: No requiere cambio de esquema (`jsonb`). Para adjuntos entrantes de Evolution se puede almacenar `{ evolutionKey: { id, remoteJid, fromMe }, evolutionMessage }` en `payload` y `waMediaId = "evo:" + key.id` para recuperar el archivo con `POST /chat/getBase64FromMediaMessage/{instanceName}` en `ensureAssetAvailable` y `leerAdjunto`.
+3. **`contact` / `conversation` / `message`**: **Cero cambios de esquema**.
+   - `contact.channel` sigue siendo `"whatsapp"`.
+   - `contact.waIdentity` sigue usando el teléfono normalizado (`52...`) o `lid:<id>` (análogo a `bsuid:<id>` cuando no venga teléfono).
+   - `message.waMessageId` (UNIQUE) sigue almacenando el ID del mensaje en WhatsApp (`key.id` de Baileys/Evolution).
+4. **Migración aditiva**: Se generará exclusivamente con `pnpm db:generate` (`drizzle/0032_*.sql` + snapshot + `_journal.json`), nunca editada a mano. Al arrancar una instancia existente sin `EVOLUTION=on`, `evolution_credentials` permanece vacía e inerte.
+
+---
+
+## C. Endpoints de API (Resumen — ver detalle completo en `contracts/evolution-api.md`)
+
+1. **`GET /api/settings/whatsapp`** (extendido sin romper contrato Meta):
+   - Mantiene `{ connection }` para Meta y añade opcionalmente cuando `EVOLUTION=on`: `provider: "meta" | "evolution" | null`, `evolutionAvailable: boolean`, `evolution: EvolutionConnectionDto | null`.
+2. **`POST /api/settings/evolution/instance`** (`withAuth` + `canConfigure`):
+   - Crea la instancia en Evolution API, configura el webhook con headers secretos, cifra token + secreto y guarda `evolution_credentials`. Devuelve estado + QR inicial si está disponible.
+3. **`GET /api/settings/evolution/qr`** (`withAuth` + `canConfigure`):
+   - Solicita `GET /instance/connect/{instanceName}` en Evolution API y devuelve `{ status, base64, code, pairingCode }`. (Opcionalmente acepta `?phone=...` para obtener `pairingCode`).
+4. **`GET /api/settings/evolution/status`** (`withAuth`):
+   - Consulta `GET /instance/connectionState/{instanceName}`, sincroniza `status` en `evolution_credentials` y devuelve `{ status, phoneNumber, profileName }`.
+5. **`DELETE /api/settings/evolution/instance`** (`withAuth` + `canConfigure`):
+   - Cierra sesión (`DELETE /instance/logout/{instanceName}`) y opcionalmente elimina la instancia (`DELETE /instance/delete/{instanceName}?deleteRemote=true|false`), borra `evolution_credentials` de la BD y conserva contactos/conversaciones/leads.
+6. **`POST /api/contacts/sync-evolution`** (`withAuth` + `canConfigure`):
+   - Sincroniza contactos desde `POST /chat/findContacts/{instanceName}` usando la lógica segura de `importContacts` (sin crear hilos ni leads vacíos, respetando `nameSource === "manual"`).
+7. **`POST /api/webhooks/evolution/[webhookToken]`** (público):
+   - Capa 1: valida `[webhookToken]` contra `META_WEBHOOK_VERIFY_TOKEN` (o token dedicado).
+   - Capa 2: resuelve organización por `payload.instance` → `evolution_credentials.instanceName`, verifica el header secreto (`x-vocero-webhook-secret` / `authorization`) con `safeEqual` contra `webhookSecret` descifrado (o `apikey` si aplica).
+   - Persiste en `webhook_event` vía `recibirEvento("evolution", ...)` antes de responder `200` (o `503` si falla BD).
+
+---
+
+## D. Mapeo de Mensajería y Eventos (Evolution API v2 → Vocero CRM)
+
+### 1. Enrutamiento de webhooks (`src/server/evolution/ingest.ts`)
+| Evento Evolution (`payload.event`) | Acción en Vocero |
+|---|---|
+| `messages.upsert` | Si `data.key.fromMe === false` → `ingestInboundMessage` / reacción / edición. Si `data.key.fromMe === true` → verificar si no es eco de envío propio reciente → `ingestManualEcho` (`origin: "manual"`, pausa IA). |
+| `messages.update` | Normalizar status (`PENDING`, `SERVER_ACK`, `DELIVERY_ACK`, `READ`, `PLAYED`, `ERROR` y códigos 0–5) → `applyStatusUpdate(organizationId, { id, status, timestamp })`. |
+| `messages.edited` (si se suscribe) | Actualizar texto/caption en `message`/`media_asset` y emitir SSE `message.updated` (reutilizando lógica de `ediciones.ts`). |
+| `connection.update` | Mapear `data.state` (`open` → `connected`, `connecting` → `connecting`, `close` → `disconnected` o `reconnect_required` según `statusReason` 401/loggedOut) y publicar SSE `whatsapp.connection`. |
+| `qrcode.updated` | Publicar evento SSE `whatsapp.qr` con `{ base64, code, pairingCode }` para refresco en vivo en la UI sin polling agresivo. |
+| `contacts.upsert` / `contacts.update` | Actualizar `contact.name` únicamente en contactos existentes cuyo `nameSource === "perfil"`. |
+
+### 2. Identidad de contacto y filtrado de JIDs
+- **JIDs permitidos**: Únicamente chats individuales (`@s.whatsapp.net`) o multi-device LID (`@lid`).
+- **JIDs ignorados**: `@g.us` (grupos), `status@broadcast` (estados), `@newsletter` (canales), JID propio si corresponde.
+- **Extracción de teléfono**:
+  - Si `remoteJid` termina en `@s.whatsapp.net`: extraer parte local, limpiar dígitos y normalizar con `normalizeMx()`.
+  - Si `remoteJid` termina en `@lid`: revisar `key.remoteJidAlt` o `data.senderPn` / `participantAlt`. Si trae número real → usarlo como `phone` y `identity = normalizeMx(phone)` (guardando el LID en `waUserId`). Si no trae número → `identity = "lid:" + lidId`, `phone = null`, `waUserId = lidId` (reconciliación análoga a `bsuid:`).
+
+### 3. Mapeo de tipos de mensaje entrantes (`data.message`)
+| Estructura en `data.message` (Evolution v2) | `type` en Vocero | `text` / `media` / `payload` |
+|---|---|---|
+| `conversation` | `"text"` | `text = data.message.conversation` |
+| `extendedTextMessage` | `"text"` | `text = extendedTextMessage.text`, cita de `contextInfo.stanzaId` |
+| `buttonsResponseMessage` / `listResponseMessage` / `templateButtonReplyMessage` | `"text"` | Rótulo elegido (`selectedDisplayText` / `title`) |
+| `imageMessage` | `"image"` | `mediaAsset` (`kind: "image"`, `caption`, `mimeType`, `fetchStatus: "pending"`) |
+| `videoMessage` | `"video"` | `mediaAsset` (`kind: "video"`, `caption`, `mimeType`, `fetchStatus: "pending"`) |
+| `audioMessage` | `"audio"` | `mediaAsset` (`kind: "audio"`, `mimeType`, `fetchStatus: "pending"`) |
+| `documentMessage` / `documentWithCaptionMessage` | `"document"` | `mediaAsset` (`kind: "document"`, `fileName`, `caption`, `mimeType`) |
+| `stickerMessage` | `"sticker"` | `mediaAsset` (`kind: "sticker"`, `mimeType`) |
+| `locationMessage` | `"location"` | `mediaAsset` (`kind: "location"`, `payload: { latitude, longitude, name, address }`, `fetchStatus: "available"`) |
+| `contactMessage` / `contactsArrayMessage` | `"contacts"` | `mediaAsset` (`kind: "contacts"`, `payload: parseVcard(...)`, `fetchStatus: "available"`) |
+| `reactionMessage` | (no inserta mensaje) | Llama a `guardarReaccion` buscando por `reactionMessage.key.id` |
+| `editedMessage` / `protocolMessage` (`type === 14`) | (no inserta mensaje) | Actualiza texto editado (`editedAt`, `originalText`) + SSE `message.updated` |
+| `protocolMessage` (otros), `senderKeyDistributionMessage`, etc. | (ignorado) | Descartado sin error |
+| Encuestas / pedidos / otros no renderizables | tipo original | Guardado como `sin_vista` (`text: null`, `despertar: false`) |
+
+---
+
+## E. Seguridad y Multi-Tenancy
+
+1. **Variables de entorno del servidor**:
+   - `EVOLUTION`: bandera opcional (`"on"` para activar; ausente/otro valor = apagado).
+   - `EVOLUTION_API_URL`: URL base del servidor Evolution en Coolify (ej. `https://evo.tudominio.com`). Validada con `z.string().url().optional()` en `env.ts` (solo exigida en runtime cuando `EVOLUTION=on`).
+   - `EVOLUTION_API_KEY`: Global API Key de Evolution. Añadida a `SECRET_KEYS` en `src/server/doctor/checks.ts` para jamás imprimirse en `pnpm doctor`.
+2. **Cifrado de secretos por instancia**:
+   - Cada instancia recibe un `token` propio al crearse y un `webhookSecret` generado con `randomBytes(32).toString("hex")` en Vocero.
+   - Ambos se cifran con `encryptSecret()` (AES-256-GCM) y se leen solo en servidor con `decryptSecret()`.
+3. **Autenticación de Webhooks**:
+   - URL con segmento secreto: `/api/webhooks/evolution/${META_WEBHOOK_VERIFY_TOKEN}`.
+   - Header secreto configurado por instancia en `webhook.headers`: `x-vocero-webhook-secret: <webhookSecret>`.
+   - Al recibir el `POST`, primero se resuelve la organización por `payload.instance` → `evolution_credentials.instanceName`, se descifra su `webhookSecretCipher` y se valida con `safeEqual()` (`timingSafeEqual`) antes de guardar en `webhook_event`. Si falla la cabecera → `401`.
+4. **Aislamiento de instancias en servidor Evolution compartido**:
+   - El `instanceName` lo genera exclusivamente el servidor Vocero usando un identificador ligado a la organización (ej. `vocero_${orgId.slice(-12)}` o `vocero_${slug}_${shortHash}`), **no** un nombre libre arbitrario introducido por el usuario, impidiendo que una organización apunte a o sobrescriba la instancia de otra.
+   - Si en el futuro se permite más de una instancia o conexión custom, `evolution_credentials.instance_name` mantiene `UNIQUE` en PostgreSQL y toda query usa `scoped(schema.evolutionCredentials.organizationId, organizationId)`.
+5. **Prevención de duplicados y ecos propios**:
+   - Deduplicación nivel HTTP/webhook: `webhook_event.huella` (`sha256(rawBody)`) `UNIQUE`.
+   - Deduplicación nivel mensaje: `message.wa_message_id` `UNIQUE` con `ON CONFLICT DO NOTHING`.
+   - Protección de carrera `fromMe` en envíos propios: un `Set`/`Map` acotado en memoria con TTL (p. ej. 60 s) o marca temporal por `(organizationId, key.id)` bloquea que un webhook `messages.upsert` con `fromMe: true` del propio envío se procese antes de que `persistOutbound` concluya, o bien `ingestManualEcho` espera/omite IDs emitidos por Vocero.
+
+---
+
+## F. Interfaz (Ajustes → WhatsApp y Bandeja)
+
+1. **Ajustes → WhatsApp (`whatsapp-wizard.tsx` + `evolution-wizard.tsx`)**:
+   - Si `evolutionAvailable === false`: se renderiza exactamente el `WhatsappWizard` actual de Meta, sin cambios visuales ni funcionales.
+   - Si `evolutionAvailable === true`:
+     - Si ya hay conexión Meta activa → muestra Meta conectado + aviso de desconectar primero para usar Evolution.
+     - Si ya hay conexión Evolution activa → muestra `EvolutionWizard` (estado, número conectado, botón «Refrescar estado», botón «Desconectar», visor de QR cuando `status !== "connected"`, y `EntregasCard` para webhooks fallidos).
+     - Si no hay conexión → muestra un selector de proveedor con dos tarjetas/pestañas: **«WhatsApp Cloud API (Meta)»** y **«Evolution API (Código QR)»**.
+2. **Visualización de QR**:
+   - Muestra el QR decodificado (`<img src={qrBase64} />`), contador visual de expiración (~45-60 s), botón «Actualizar QR», alternativa opcional de `pairingCode` por teléfono, y actualización automática vía eventos SSE (`whatsapp.qr` / `whatsapp.connection`) con fallback de polling cada 3 s mientras `status === "connecting"`.
+3. **Bandeja, Contactos y Plantillas**:
+   - En `Composer`: si el proveedor de WhatsApp es `evolution`, la caja de texto libre permanece siempre habilitada (no aparece el candado de «ventana de 24 h cerrada» ni el selector de plantillas Meta).
+   - En `StartConversation` (pantalla Contactos): si el proveedor es `evolution`, en lugar de exigir una plantilla aprobada, muestra un campo de mensaje de texto directo para iniciar la conversación.
+   - En `settings/templates`: si el proveedor activo es Evolution, muestra un aviso informativo indicando que las plantillas aprobadas solo aplican a WhatsApp Cloud API de Meta.
+4. **Onboarding y Estado de Canales**:
+   - `onboardingStatus` (`src/server/onboarding/status.ts`) marca el paso `"whatsapp"` como `"ready"` cuando cualquiera de los dos (`meta_credentials` o `evolution_credentials`) tenga `status === "connected"`.
+   - `channelsStatus` (`src/server/channels/status.ts`) reporta `source: "evolution"` y el `phoneNumber` conectado para el canal `whatsapp` cuando aplique.
+
+---
+
+## G. Estrategia de Pruebas
+
+1. **Pruebas unitarias (`tests/unit/`)**:
+   - `evolution-webhook.test.ts`: Parseo y normalización de todos los eventos v2 (`messages.upsert` texto/media/cita/reacción/edición/`fromMe`, `@lid` vs `@s.whatsapp.net`, descarte de `@g.us`/`status@broadcast`, `messages.update` como objeto y como array, `connection.update`, `qrcode.updated`).
+   - `evolution-client.test.ts`: Construcción de URLs, headers `apikey`, manejo de errores HTTP y timeouts, limpieza de prefijo `data:...;base64,`.
+   - `whatsapp-provider.test.ts`: Resolución `"meta" | "evolution"`, exclusión mutua al conectar, `capabilitiesForConnection` (ventana abierta para Evolution, 24 h para Meta).
+   - `evolution-flag.test.ts`: `EVOLUTION` apagado → `404` en rutas y oculto en estado; `EVOLUTION=on` → habilitado.
+   - Verificar que todos los guardarraíles existentes (`conflict-targets.test.ts`, `tenant.test.ts`, `stage-history-guard.test.ts`, `health.test.ts`, `openapi.test.ts`) sigan en verde.
+2. **Mocks locales (`WA_MOCK_ENABLED=true`, bloqueados en producción por `dev-guard.ts`)**:
+   - `src/server/dev/evolution-mock-state.ts` y `src/app/api/dev/evolution-mock/[...path]/route.ts`: Simulan `/instance/create`, `/instance/connect/{instance}`, `/instance/connectionState/{instance}`, `/instance/logout/{instance}`, `/message/sendText/{instance}`, `/message/sendMedia/{instance}`, `/message/sendWhatsAppAudio/{instance}`, `/chat/getBase64FromMediaMessage/{instance}`, `/chat/findContacts/{instance}`.
+   - Endpoints auxiliares de test: simular QR escaneado (`connection.update`), inbound de texto/media y `messages.update` (`DELIVERY_ACK` / `READ`).
+3. **Pruebas E2E (`tests/e2e/us-evolution.md` + `scripts/e2e-evolution.mjs`)**:
+   - Flujo completo contra la app viva con `EVOLUTION=on` y `EVOLUTION_API_URL=http://localhost:3000/api/dev/evolution-mock`: crear instancia, obtener QR, conectar, recibir mensaje entrante, descargar media por `/api/media/[id]` y `/api/bot/media/[id]`, responder desde UI y `/api/bot/messages`, recibir estado `READ`, desconectar y comprobar que con `EVOLUTION` apagado responde `404`.
+4. **Verificación en vivo (Principio IX)**:
+   - Pruebas controladas contra la instancia real de Evolution API v2 en Coolify usando **únicamente números en allowlist de prueba**, sin ráfagas (delay mínimo entre envíos) y verificando recepción de webhooks por HTTPS público.
+
+---
+
+## H. Matriz de Verificación de Compatibilidad con Evolution API v2
+
+Verificación contrastada contra la documentación oficial de **Evolution API v2** (`doc.evolution-api.com`):
+
+| Capacidad | Endpoint / Evento verificado en Evolution v2 | Hallazgo de compatibilidad y regla de implementación |
+|---|---|---|
+| Crear instancia | `POST /instance/create` (`apikey` global) | Acepta `{ instanceName, qrcode: true, integration: "WHATSAPP-BAILEYS", webhook: { enabled, url, byEvents: false, base64: false, headers, events } }`. Devuelve datos de instancia y `hash`/`token` + opcionalmente `qrcode`. **No usar** formato plano v1. |
+| Obtener QR / Pairing | `GET /instance/connect/{instanceName}` | Devuelve `{ code, base64, pairingCode, count }` (algunas versiones anidan bajo `qrcode: { base64, code }`). El cliente debe soportar **ambas formas**: `res.base64 ?? res.qrcode?.base64`. |
+| Estado de conexión | `GET /instance/connectionState/{instanceName}` | Devuelve `{ instance: { instanceName, state: "open" \| "connecting" \| "close" } }`. Soportar lectura tolerante de `res.instance?.state ?? res.state`. |
+| Configurar Webhook | `POST /webhook/set/{instanceName}` | En v2 el cuerpo se envuelve en `{ webhook: { enabled: true, url, byEvents: false, base64: false, headers: { ... }, events: [...] } }`. Usar `base64: false` para no saturar PostgreSQL (`webhook_event`) con binarios. |
+| Logout / Delete | `DELETE /instance/logout/{instanceName}` y `DELETE /instance/delete/{instanceName}` | `logout` desconecta la sesión de WhatsApp manteniendo la instancia; `delete` la borra del servidor. Al desconectar en Vocero haremos `logout` (y `delete` best-effort o configurable) para no dejar instancias huérfanas en el servidor compartido. |
+| Enviar texto (+ cita) | `POST /message/sendText/{instanceName}` | En v2 los parámetros son **planos** en la raíz: `{ number, text, delay?, linkPreview?, quoted?: { key: { remoteJid, fromMe, id }, message? } }` (no `{ textMessage: { text } }` de v1). Devuelve `{ key: { remoteJid, fromMe, id }, messageTimestamp, status }`. |
+| Enviar imagen/video/doc | `POST /message/sendMedia/{instanceName}` | En v2 es **plano**: `{ number, mediatype: "image" \| "video" \| "document", mimetype, caption?, media, fileName, quoted? }` (en v1 iba dentro de `mediaMessage`). **CRÍTICO**: si `media` va en Base64, debe ser **Base64 puro SIN el prefijo `data:<mime>;base64,`** (enviar el prefijo causa HTTP 400 en Evolution v2). |
+| Enviar nota de voz (PTT) | `POST /message/sendWhatsAppAudio/{instanceName}` | Cuerpo v2: `{ number, audio, delay?, encoding? }` (también acepta `quoted`). El campo `audio` en Base64 también debe ir **sin prefijo `data:...`**. |
+| Enviar ubicación / contacto | `POST /message/sendLocation/{instanceName}` · `POST /message/sendContact/{instanceName}` | `sendLocation` plano `{ number, name, address, latitude, longitude }`. `sendContact` usa `{ number, contact: [{ fullName, wuid, phoneNumber }] }`. |
+| Enviar reacción | `POST /message/sendReaction/{instanceName}` | Cuerpo: `{ key: { remoteJid, fromMe, id }, reaction: emoji }` (`""` quita la reacción). Requiere conocer `fromMe` y `remoteJid` del mensaje objetivo, que Vocero ya conoce en `message.direction` y `contact.waIdentity`. |
+| Typing y marcar leído | `POST /chat/sendPresence/{instanceName}` y `PUT /chat/markMessageAsRead/{instanceName}` | **Atención**: `markMessageAsRead` en v2 usa método **`PUT`** (no `POST`) y body `{ readMessages: [{ remoteJid, fromMe: false, id }] }`. `sendPresence` usa `POST` con `{ number, delay, presence: "composing" }`. |
+| Descargar media entrante | `POST /chat/getBase64FromMediaMessage/{instanceName}` | Body: `{ message: { key: { id, remoteJid?, fromMe? } }, convertToMp4: false }`. Devuelve `{ mimetype, fileName, base64, size }`. Limpiar prefijo `data:...` si alguna versión lo incluyera antes de `Buffer.from(b64, "base64")`. |
+| Sincronizar contactos | `POST /chat/findContacts/{instanceName}` | Body `{}` o `{ where: {} }`. Devuelve arreglo de contactos `{ id, remoteJid, name, pushName, profilePicUrl }`. |
+| Webhook `messages.update` | `event: "messages.update"` | Según subversión de Evolution v2, `data` puede llegar como **array** `[{ key: { id, remoteJid, fromMe }, update: { status } }]` o como **objeto plano** `{ keyId, remoteJid, fromMe, status }`. El parser debe aceptar ambas variantes y mapear tanto strings (`PENDING`, `SERVER_ACK`, `DELIVERY_ACK`, `READ`, `PLAYED`) como códigos numéricos Baileys (`0..4`). |
+| Webhook `messages.upsert` | `event: "messages.upsert"` | `data` puede llegar como objeto único o array; puede traer `@lid` en `key.remoteJid` con el número real en `key.remoteJidAlt` o `senderPn`. El parser debe normalizar ambos. |
+
+> **Recomendación previa a la implementación**: Al desplegar Evolution API v2 en Coolify, fijar una etiqueta de imagen exacta (ej. `atendai/evolution-api:v2.2.3` o la elegida por el equipo) y validar un `curl` contra `/instance/create`, `/instance/connect` y `/webhook/set` en el entorno de staging para confirmar la sub-variante exacta de la imagen desplegada.
+
+---
+
+## Orden Recomendado de Implementación (cuando se autorice)
+
+1. **Base de datos y entorno**: Añadir `evolutionCredentials` y enum `"evolution"` en `schema.ts`, prefijo `ecred` en `ids.ts`, generar migración con `pnpm db:generate`, y agregar variables opcionales en `env.ts` / `.env.example` + `evolution/flag.ts`.
+2. **Cliente HTTP y Gestión de Instancias**: `src/lib/evolution/client.ts`, `src/server/evolution/credentials.ts`, `src/server/evolution/instance.ts` y rutas `/api/settings/evolution/*`.
+3. **Webhooks e Ingesta**: `src/app/api/webhooks/evolution/[webhookToken]/route.ts`, `webhooks/organizacion.ts`, `webhooks/procesar.ts`, y `src/server/evolution/ingest.ts` (mensajes, ecos `fromMe`, estados, reacciones, ediciones, QR y estado de conexión).
+4. **Abstracción de Proveedor y Salida**: `src/server/whatsapp/provider.ts`, `src/server/evolution/send.ts`, adaptación de `inbox/send.ts`, `whatsapp/media.ts`, `inbox/reacciones.ts`, `inbox/queries.ts`, `/api/bot/typing`, `/api/bot/media/[mediaId]`, `/api/bot/context`, y `StartConversation`.
+5. **UI, Onboarding y Contactos**: `evolution-wizard.tsx`, actualización de `whatsapp-wizard.tsx`, `composer.tsx`, `start-conversation.tsx`, `onboarding/status.ts`, `channels/status.ts`, `doctor/checks.ts`, y `POST /api/contacts/sync-evolution`.
+6. **Mocks, Unit Tests y E2E**: `evolution-mock`, unit tests de parser/contratos, guión E2E, gates (`typecheck`, `lint`, `test`, `build`) con `EVOLUTION` apagado y encendido, y prueba controlada contra Coolify.
