@@ -115,8 +115,7 @@ export const evolutionCredentials = pgTable(
 ```
 
 ### 2. Cambios mínimos en tablas existentes (aditivos y compatibles)
-1. **`webhook_event.fuente`**: Ampliar el enum de `["whatsapp", "meta_instagram", "meta_messenger", "zernio"]` a `["whatsapp", "meta_instagram", "meta_messenger", "zernio", "evolution"]`.
-   - En PostgreSQL / Drizzle esto no altera datos existentes; el `check`/tipo texto sigue aceptando todos los valores previos.
+1. **`webhook_event.fuente`**: La columna PostgreSQL `fuente` es `text NOT NULL`. La incorporación del valor `"evolution"` al tipo `FuenteWebhook` (y al enum en `schema.ts`, `organizacion.ts` y `procesar.ts`) se realiza en la **Fase 3 (Webhooks e Ingesta)**, no en la Fase 1; no altera datos existentes ni requiere migración destructiva.
 2. **`media_asset.payload`**: No requiere cambio de esquema (`jsonb`). Para adjuntos entrantes de Evolution se puede almacenar `{ evolutionKey: { id, remoteJid, fromMe }, evolutionMessage }` en `payload` y `waMediaId = "evo:" + key.id` para recuperar el archivo con `POST /chat/getBase64FromMediaMessage/{instanceName}` en `ensureAssetAvailable` y `leerAdjunto`.
 3. **`contact` / `conversation` / `message`**: **Cero cambios de esquema**.
    - `contact.channel` sigue siendo `"whatsapp"`.
@@ -141,7 +140,7 @@ export const evolutionCredentials = pgTable(
 6. **`POST /api/contacts/sync-evolution`** (`withAuth` + `canConfigure`):
    - Sincroniza contactos desde `POST /chat/findContacts/{instanceName}` usando la lógica segura de `importContacts` (sin crear hilos ni leads vacíos, respetando `nameSource === "manual"`).
 7. **`POST /api/webhooks/evolution/[webhookToken]`** (público):
-   - Capa 1: valida `[webhookToken]` contra `META_WEBHOOK_VERIFY_TOKEN` (o token dedicado).
+   - Capa 1: valida `[webhookToken]` contra `EVOLUTION_WEBHOOK_TOKEN` (token dedicado; no reutilizar `META_WEBHOOK_VERIFY_TOKEN`).
    - Capa 2: resuelve organización por `payload.instance` → `evolution_credentials.instanceName`, verifica el header secreto (`x-vocero-webhook-secret` / `authorization`) con `safeEqual` contra `webhookSecret` descifrado (o `apikey` si aplica).
    - Persiste en `webhook_event` vía `recibirEvento("evolution", ...)` antes de responder `200` (o `503` si falla BD).
 
@@ -189,14 +188,15 @@ export const evolutionCredentials = pgTable(
 ## E. Seguridad y Multi-Tenancy
 
 1. **Variables de entorno del servidor**:
-   - `EVOLUTION`: bandera opcional (`"on"` para activar; ausente/otro valor = apagado).
+   - `EVOLUTION`: bandera opcional (solo `"on"` tras `trim()` y `toLowerCase()` activa Evolution; ausente o cualquier otro valor como `true`, `1`, `yes`, `si` = apagado).
    - `EVOLUTION_API_URL`: URL base del servidor Evolution en Coolify (ej. `https://evo.tudominio.com`). Validada con `z.string().url().optional()` en `env.ts` (solo exigida en runtime cuando `EVOLUTION=on`).
    - `EVOLUTION_API_KEY`: Global API Key de Evolution. Añadida a `SECRET_KEYS` en `src/server/doctor/checks.ts` para jamás imprimirse en `pnpm doctor`.
+   - `EVOLUTION_WEBHOOK_TOKEN`: Token dedicado para el segmento secreto de `/api/webhooks/evolution/<token>` (no reutilizar `META_WEBHOOK_VERIFY_TOKEN`). Añadido también a `SECRET_KEYS` en `src/server/doctor/checks.ts`.
 2. **Cifrado de secretos por instancia**:
    - Cada instancia recibe un `token` propio al crearse y un `webhookSecret` generado con `randomBytes(32).toString("hex")` en Vocero.
    - Ambos se cifran con `encryptSecret()` (AES-256-GCM) y se leen solo en servidor con `decryptSecret()`.
 3. **Autenticación de Webhooks**:
-   - URL con segmento secreto: `/api/webhooks/evolution/${META_WEBHOOK_VERIFY_TOKEN}`.
+   - URL con segmento secreto: `/api/webhooks/evolution/${EVOLUTION_WEBHOOK_TOKEN}`.
    - Header secreto configurado por instancia en `webhook.headers`: `x-vocero-webhook-secret: <webhookSecret>`.
    - Al recibir el `POST`, primero se resuelve la organización por `payload.instance` → `evolution_credentials.instanceName`, se descifra su `webhookSecretCipher` y se valida con `safeEqual()` (`timingSafeEqual`) antes de guardar en `webhook_event`. Si falla la cabecera → `401`.
 4. **Aislamiento de instancias en servidor Evolution compartido**:
@@ -275,9 +275,9 @@ Verificación contrastada contra la documentación oficial de **Evolution API v2
 
 ## Orden Recomendado de Implementación (cuando se autorice)
 
-1. **Base de datos y entorno**: Añadir `evolutionCredentials` y enum `"evolution"` en `schema.ts`, prefijo `ecred` en `ids.ts`, generar migración con `pnpm db:generate`, y agregar variables opcionales en `env.ts` / `.env.example` + `evolution/flag.ts`.
-2. **Cliente HTTP y Gestión de Instancias**: `src/lib/evolution/client.ts`, `src/server/evolution/credentials.ts`, `src/server/evolution/instance.ts` y rutas `/api/settings/evolution/*`.
-3. **Webhooks e Ingesta**: `src/app/api/webhooks/evolution/[webhookToken]/route.ts`, `webhooks/organizacion.ts`, `webhooks/procesar.ts`, y `src/server/evolution/ingest.ts` (mensajes, ecos `fromMe`, estados, reacciones, ediciones, QR y estado de conexión).
+1. **Base de datos y entorno (Fase 1)**: Añadir `evolutionCredentials` en `schema.ts`, prefijo `ecred` en `ids.ts`, generar migración con `pnpm db:generate`, agregar variables opcionales (`EVOLUTION`, `EVOLUTION_API_URL`, `EVOLUTION_API_KEY`, `EVOLUTION_WEBHOOK_TOKEN`) en `env.ts` / `.env.example`, registrar los secretos en `SECRET_KEYS` de `doctor/checks.ts`, e implementar `evolution/flag.ts` (solo `"on"`).
+2. **Cliente HTTP y Gestión de Instancias (Fase 2)**: `src/lib/evolution/client.ts`, `src/server/evolution/credentials.ts`, `src/server/evolution/instance.ts` y rutas `/api/settings/evolution/*`.
+3. **Webhooks e Ingesta (Fase 3)**: `src/app/api/webhooks/evolution/[webhookToken]/route.ts`, ampliación de `FuenteWebhook` (`"evolution"`) en `schema.ts`, `webhooks/organizacion.ts`, `webhooks/procesar.ts`, y `src/server/evolution/ingest.ts` (mensajes, ecos `fromMe`, estados, reacciones, ediciones, QR y estado de conexión).
 4. **Abstracción de Proveedor y Salida**: `src/server/whatsapp/provider.ts`, `src/server/evolution/send.ts`, adaptación de `inbox/send.ts`, `whatsapp/media.ts`, `inbox/reacciones.ts`, `inbox/queries.ts`, `/api/bot/typing`, `/api/bot/media/[mediaId]`, `/api/bot/context`, y `StartConversation`.
 5. **UI, Onboarding y Contactos**: `evolution-wizard.tsx`, actualización de `whatsapp-wizard.tsx`, `composer.tsx`, `start-conversation.tsx`, `onboarding/status.ts`, `channels/status.ts`, `doctor/checks.ts`, y `POST /api/contacts/sync-evolution`.
 6. **Mocks, Unit Tests y E2E**: `evolution-mock`, unit tests de parser/contratos, guión E2E, gates (`typecheck`, `lint`, `test`, `build`) con `EVOLUTION` apagado y encendido, y prueba controlada contra Coolify.

@@ -7,7 +7,7 @@
 ## 1. Contratos internos de configuración (`/api/settings/evolution/*`)
 
 Todos los endpoints bajo `/api/settings/evolution/*`:
-- Responden **`404` sin cuerpo** si `evolutionEnabled()` es `false` (`EVOLUTION` no está activo o faltan `EVOLUTION_API_URL` / `EVOLUTION_API_KEY`).
+- Responden **`404` sin cuerpo** si `evolutionEnabled()` es `false` (`EVOLUTION` no es `"on"`). Si `EVOLUTION=on` pero faltan `EVOLUTION_API_URL` o `EVOLUTION_API_KEY` al operar contra Evolution, responden error de configuración/disponibilidad (`503 evolution_unavailable`).
 - Requieren sesión autenticada (`withAuth`). Las operaciones de escritura exigen `canConfigure(session.role)` (`403 forbidden` en caso contrario).
 - Nunca devuelven `EVOLUTION_API_KEY`, `token` descifrado ni `webhookSecret` descifrado.
 
@@ -113,7 +113,7 @@ Desconecta la sesión de WhatsApp en Evolution (`/instance/logout/{instanceName}
 
 ### `POST /api/webhooks/evolution/[webhookToken]`
 - **Superficie apagada**: Si `!evolutionEnabled()` → `404` sin cuerpo.
-- **Capa 1 (Token de ruta)**: `isValidWebhookToken(webhookToken, env.META_WEBHOOK_VERIFY_TOKEN)`. Si no coincide → `404`.
+- **Capa 1 (Token de ruta)**: `isValidWebhookToken(webhookToken, env.EVOLUTION_WEBHOOK_TOKEN)` (token dedicado; no reutilizar `META_WEBHOOK_VERIFY_TOKEN`). Si falta configurado o no coincide → `404`.
 - **Capa 2 (Autenticación de entrega)**:
   1. Lee `rawBody` y parsea JSON. Si el JSON es inválido → `200 { "received": true }` (evita bucles de reintento infinitos).
   2. Extrae `instanceName` de `payload.instance`. Si falta → `200 { "received": true, "ignored": true }`.

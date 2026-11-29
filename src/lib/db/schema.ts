@@ -548,6 +548,48 @@ export const metaCredentials = pgTable(
 );
 
 /**
+ * 076 — Credenciales de Evolution API v2 (proveedor alternativo de WhatsApp
+ * detrás de la bandera `EVOLUTION=on`). La tabla se crea siempre (migración
+ * aditiva); apagada la bandera, permanece vacía e inerte.
+ *
+ * Una instancia de Evolution por organización (`organization_id` e
+ * `instance_name` únicos) para aislar sesiones y secretos en servidores
+ * compartidos. Tanto el token de instancia como el secreto de webhook se
+ * cifran con AES-256-GCM (`src/lib/crypto/`).
+ */
+export const evolutionCredentials = pgTable(
+  "evolution_credentials",
+  {
+    id: text("id").primaryKey(),
+    organizationId: text("organization_id")
+      .notNull()
+      .references(() => organization.id, { onDelete: "cascade" }),
+    instanceName: text("instance_name").notNull(),
+    instanceId: text("instance_id"),
+    phoneNumber: text("phone_number"),
+    profileName: text("profile_name"),
+    ownerJid: text("owner_jid"),
+    tokenCipher: text("token_cipher").notNull(),
+    tokenIv: text("token_iv").notNull(),
+    tokenTag: text("token_tag").notNull(),
+    webhookSecretCipher: text("webhook_secret_cipher").notNull(),
+    webhookSecretIv: text("webhook_secret_iv").notNull(),
+    webhookSecretTag: text("webhook_secret_tag").notNull(),
+    status: text("status", {
+      enum: ["disconnected", "connecting", "connected", "reconnect_required"],
+    })
+      .notNull()
+      .default("disconnected"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("evolution_credentials_org_uq").on(t.organizationId),
+    uniqueIndex("evolution_credentials_instance_uq").on(t.instanceName),
+  ]
+);
+
+/**
  * 014 - Credenciales del canal de Instagram. Tabla explicita (no un jsonb
  * generico) porque unas credenciales tienen forma fija y conocida: asi
  * conservan tipado e indices. El token se cifra con los mismos helpers que el

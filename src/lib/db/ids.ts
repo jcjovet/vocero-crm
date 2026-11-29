@@ -50,6 +50,8 @@ const prefixes = {
   conversationPin: "pin",
   // 072 — reacciones a mensajes
   messageReaction: "rx",
+  // 076 — proveedor Evolution API
+  evolutionCredentials: "ecred",
 } as const;
 
 export type IdKind = keyof typeof prefixes;

@@ -56,6 +56,8 @@ const SECRET_KEYS = new Set<string>([
   "OPENROUTER_API_TOKEN",
   "META_APP_SECRET",
   "BOT_API_KEY",
+  "EVOLUTION_API_KEY",
+  "EVOLUTION_WEBHOOK_TOKEN",
 ]);
 
 const FIX: Record<string, string> = {
