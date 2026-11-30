@@ -201,49 +201,59 @@ export function mediaInputFrom(msg: WebhookMessage): MediaInput | null {
   return null;
 }
 
+type DbExecutor = Pick<ReturnType<typeof getDb>, "select" | "insert" | "update">;
+
 /**
- * Crea el media_asset de un mensaje recién insertado y dispara la descarga en
- * segundo plano si hay binario. Jamás lanza hacia el webhook (FR-013).
+ * Inserta el `media_asset` y vincula `message.mediaAssetId` dentro de la misma
+ * transacción del mensaje. Lanza si falla Postgres para revertir el mensaje
+ * y evitar mensajes huérfanos sin adjunto al reintentar.
  */
-async function attachMediaAsset(
+async function insertMediaAssetInTx(
+  db: DbExecutor,
   organizationId: string,
   messageId: string,
   media: MediaInput
-): Promise<typeof schema.mediaAsset.$inferSelect | null> {
-  try {
-    const db = getDb();
-    const inserted = await db
-      .insert(schema.mediaAsset)
-      .values({
-        id: newId("mediaAsset"),
-        organizationId,
-        kind: media.kind,
-        waMediaId: media.waMediaId,
-        mimeType: media.mimeType,
-        fileName: media.fileName,
-        caption: media.caption,
-        payload: media.payload ?? null,
-        fetchStatus: media.fetchStatus,
-      })
-      .returning();
-    const asset = inserted[0];
-    if (!asset) return null;
-    await db
-      .update(schema.message)
-      .set({ mediaAssetId: asset.id })
-      .where(eq(schema.message.id, messageId));
-    if (asset.fetchStatus === "pending") {
-      // Descarga in-process, sin bloquear la ingesta; on-demand reintenta.
-      // 044: al terminar se avisa a la bandeja, que pintó «descargando…».
-      void ensureAssetAvailable(organizationId, asset.id)
-        .then(() => avisarAdjuntoListo(organizationId, messageId, asset.id))
-        .catch(() => {});
-    }
-    return asset;
-  } catch (err) {
-    console.warn(`[media] no se pudo registrar el adjunto de ${messageId}:`, err);
-    return null;
+): Promise<typeof schema.mediaAsset.$inferSelect> {
+  const inserted = await db
+    .insert(schema.mediaAsset)
+    .values({
+      id: newId("mediaAsset"),
+      organizationId,
+      kind: media.kind,
+      waMediaId: media.waMediaId,
+      mimeType: media.mimeType,
+      fileName: media.fileName,
+      caption: media.caption,
+      payload: media.payload ?? null,
+      fetchStatus: media.fetchStatus,
+    })
+    .returning();
+  const asset = inserted[0];
+  if (!asset) {
+    throw new Error(`No se pudo insertar media_asset para ${messageId}`);
   }
+  await db
+    .update(schema.message)
+    .set({ mediaAssetId: asset.id })
+    .where(eq(schema.message.id, messageId));
+  return asset;
+}
+
+/**
+ * Dispara la descarga HTTP externa del adjunto SIEMPRE fuera de la
+ * transacción SQL, tras confirmar el commit.
+ */
+function triggerMediaFetchAfterCommit(
+  organizationId: string,
+  messageId: string,
+  asset: typeof schema.mediaAsset.$inferSelect | null
+): void {
+  if (!asset || asset.fetchStatus !== "pending") return;
+  // Descarga in-process, sin bloquear la ingesta; on-demand reintenta.
+  // 044: al terminar se avisa a la bandeja, que pintó «descargando…».
+  void ensureAssetAvailable(organizationId, asset.id)
+    .then(() => avisarAdjuntoListo(organizationId, messageId, asset.id))
+    .catch(() => {});
 }
 
 /**
@@ -441,7 +451,24 @@ export async function processEchoesValue(value: WebhookValue): Promise<void> {
       continue;
     }
     try {
-      await ingestManualEcho(credentials.organizationId, echo);
+      const identity = normalizeMx(echo.to);
+      await ingestManualEcho({
+        organizationId: credentials.organizationId,
+        identity: {
+          identity,
+          channel: "whatsapp",
+          phone: identity,
+          waUserId: null,
+          profileName: null,
+        },
+        waMessageId: echo.id,
+        type: echo.type,
+        text: echo.text?.body ?? null,
+        timestamp: echo.timestamp,
+        media: mediaInputFrom(echo),
+        replyToWaMessageId: citaDelWebhook(echo),
+        sinVista: clase === "sin_vista",
+      });
     } catch (err) {
       // Un echo malformado jamás tumba el webhook (edge case del spec).
       console.error(`[webhook] error procesando echo ${echo.id}:`, err);
@@ -449,72 +476,91 @@ export async function processEchoesValue(value: WebhookValue): Promise<void> {
   }
 }
 
-async function ingestManualEcho(
-  organizationId: string,
-  echo: WebhookMessage
-): Promise<void> {
+export async function ingestManualEcho(input: {
+  organizationId: string;
+  identity: ResolvedIdentity;
+  waMessageId: string;
+  type: string;
+  text: string | null;
+  timestamp: string;
+  media?: MediaInput | null;
+  replyToWaMessageId?: string | null;
+  sinVista?: boolean;
+}): Promise<void> {
   const db = getDb();
-  const identity = normalizeMx(echo.to!);
+  const { organizationId } = input;
 
-  const { contact } = await getOrCreateContactByIdentity(organizationId, {
-    identity,
-    phone: identity,
-    waUserId: null,
-    profileName: null,
-  });
+  const { contact } = await getOrCreateContactByIdentity(
+    organizationId,
+    input.identity
+  );
   const conversation = await getOrCreateConversation(organizationId, contact.id);
 
-  const waTimestamp = toDate(echo.timestamp);
+  const waTimestamp = toDate(input.timestamp);
   // 074: una tarjeta o encuesta que el negocio mandó desde el teléfono se
   // guarda sin su contenido, como la del cliente.
-  const sinVista = tipoDeEntrante(echo.type) === "sin_vista";
+  const sinVista = input.sinVista ?? tipoDeEntrante(input.type) === "sin_vista";
+  const mediaInput = sinVista ? null : (input.media ?? null);
 
-  // Idempotencia dura: los mensajes ya registrados (o echoes repetidos) no
-  // duplican efectos — mismo wa_message_id → sin inserción ni handoff extra.
-  const inserted = await db
-    .insert(schema.message)
-    .values({
-      id: newId("message"),
-      organizationId,
-      conversationId: conversation.id,
-      waMessageId: echo.id,
-      direction: "out",
-      type: echo.type,
-      text: sinVista ? null : (echo.text?.body ?? null),
-      status: "sent",
-      origin: "manual",
-      // 039: el dueño también cita desde el teléfono.
-      replyToWaMessageId: citaDelWebhook(echo),
-      waTimestamp,
-    })
-    .onConflictDoNothing({ target: [schema.message.waMessageId] })
-    .returning();
-  const message = inserted[0];
-  if (!message) return; // duplicado
+  // Atomicidad SQL: inserción del mensaje, media_asset, marca temporal y
+  // pausa manual de la IA corren dentro de una misma transacción corta.
+  // SSE y descargas externas permanecen estrictamente post-commit.
+  const committed = await db.transaction(async (tx) => {
+    // Idempotencia dura: los mensajes ya registrados (o echoes repetidos) no
+    // duplican efectos — mismo wa_message_id → sin inserción ni handoff extra.
+    const inserted = await tx
+      .insert(schema.message)
+      .values({
+        id: newId("message"),
+        organizationId,
+        conversationId: conversation.id,
+        waMessageId: input.waMessageId,
+        direction: "out",
+        type: input.type,
+        text: sinVista ? null : input.text,
+        status: "sent",
+        origin: "manual",
+        // 039: el dueño también cita desde el teléfono.
+        replyToWaMessageId: input.replyToWaMessageId ?? null,
+        waTimestamp,
+      })
+      .onConflictDoNothing({ target: [schema.message.waMessageId] })
+      .returning();
+    const message = inserted[0];
+    if (!message) return null; // duplicado
 
-  const mediaInput = sinVista ? null : mediaInputFrom(echo);
-  const asset = mediaInput
-    ? await attachMediaAsset(organizationId, message.id, mediaInput)
-    : null;
+    const asset = mediaInput
+      ? await insertMediaAssetInTx(tx, organizationId, message.id, mediaInput)
+      : null;
 
-  // Solo lastMessageAt: un mensaje del negocio NUNCA abre la ventana de 24 h.
-  await db
-    .update(schema.conversation)
-    .set({ lastMessageAt: waTimestamp, updatedAt: new Date() })
-    .where(eq(schema.conversation.id, conversation.id));
+    // Solo lastMessageAt: un mensaje del negocio NUNCA abre la ventana de 24 h.
+    await tx
+      .update(schema.conversation)
+      .set({ lastMessageAt: waTimestamp, updatedAt: new Date() })
+      .where(eq(schema.conversation.id, conversation.id));
 
-  // Pausa automática de la IA, idempotente y atómica (solo si no hay handoff).
-  // 068: la misma que usa la Bandeja (`pausa-manual.ts`).
-  await pausarIaPorRespuestaManual(organizationId, conversation.id);
+    // Pausa automática de la IA, idempotente y atómica (solo si no hay handoff).
+    // 068: la misma que usa la Bandeja (`pausa-manual.ts`).
+    await pausarIaPorRespuestaManual(organizationId, conversation.id, tx);
+
+    return {
+      message: asset ? { ...message, mediaAssetId: asset.id } : message,
+      asset,
+    };
+  });
+
+  if (!committed) return;
+
+  triggerMediaFetchAfterCommit(organizationId, committed.message.id, committed.asset);
 
   publish(organizationId, {
     type: "message.new",
     data: {
       conversationId: conversation.id,
       message: serializeMessage(
-        message,
-        asset,
-        await resolverCita(organizationId, message)
+        committed.message,
+        committed.asset,
+        await resolverCita(organizationId, committed.message)
       ),
     },
   });
@@ -585,50 +631,64 @@ export async function ingestInboundMessage(input: {
 
   const waTimestamp = toDate(input.timestamp);
 
-  // Idempotencia dura: mismo wa_message_id → sin efectos adicionales.
-  const inserted = await db
-    .insert(schema.message)
-    .values({
-      id: newId("message"),
-      organizationId,
-      conversationId: conversation.id,
-      waMessageId: input.waMessageId,
-      direction: "in",
-      type: input.type,
-      text: input.text,
-      status: "delivered",
-      replyToWaMessageId: input.replyToWaMessageId ?? null,
-      waTimestamp,
-    })
-    .onConflictDoNothing({ target: [schema.message.waMessageId] })
-    .returning();
-  const message = inserted[0];
-  if (!message) return; // duplicado
+  // Atomicidad SQL: inserción del mensaje, `media_asset`, `unreadCount` y
+  // actividad del lead corren en la misma transacción corta. Descarga HTTP
+  // externa de media, SSE y despacho al cerebro ocurren estrictamente tras commit.
+  const committed = await db.transaction(async (tx) => {
+    // Idempotencia dura: mismo wa_message_id → sin efectos adicionales.
+    const inserted = await tx
+      .insert(schema.message)
+      .values({
+        id: newId("message"),
+        organizationId,
+        conversationId: conversation.id,
+        waMessageId: input.waMessageId,
+        direction: "in",
+        type: input.type,
+        text: input.text,
+        status: "delivered",
+        replyToWaMessageId: input.replyToWaMessageId ?? null,
+        waTimestamp,
+      })
+      .onConflictDoNothing({ target: [schema.message.waMessageId] })
+      .returning();
+    const message = inserted[0];
+    if (!message) return null; // duplicado
 
-  const asset = input.media
-    ? await attachMediaAsset(organizationId, message.id, input.media)
-    : null;
+    const asset = input.media
+      ? await insertMediaAssetInTx(tx, organizationId, message.id, input.media)
+      : null;
 
-  await db
-    .update(schema.conversation)
-    .set({
-      lastInboundAt: waTimestamp,
-      lastMessageAt: waTimestamp,
-      unreadCount: sql`${schema.conversation.unreadCount} + 1`,
-      updatedAt: new Date(),
-    })
-    .where(eq(schema.conversation.id, conversation.id));
+    await tx
+      .update(schema.conversation)
+      .set({
+        lastInboundAt: waTimestamp,
+        lastMessageAt: waTimestamp,
+        unreadCount: sql`${schema.conversation.unreadCount} + 1`,
+        updatedAt: new Date(),
+      })
+      .where(eq(schema.conversation.id, conversation.id));
 
-  await onLeadActivity(organizationId, contact.id, waTimestamp);
+    await onLeadActivity(organizationId, contact.id, waTimestamp, tx);
+
+    return {
+      message: asset ? { ...message, mediaAssetId: asset.id } : message,
+      asset,
+    };
+  });
+
+  if (!committed) return;
+
+  triggerMediaFetchAfterCommit(organizationId, committed.message.id, committed.asset);
 
   publish(organizationId, {
     type: "message.new",
     data: {
       conversationId: conversation.id,
       message: serializeMessage(
-        message,
-        asset,
-        await resolverCita(organizationId, message)
+        committed.message,
+        committed.asset,
+        await resolverCita(organizationId, committed.message)
       ),
     },
   });
@@ -643,7 +703,9 @@ export async function ingestInboundMessage(input: {
 
   // 036 — Quien contesta es el cerebro conectado; sin él, una persona. El
   // 025: `message.id` es lo que el despacho le debe al cerebro.
-  if (despachoActivo()) await despacharAlCerebro(conversation.id, organizationId, message.id);
+  if (despachoActivo()) {
+    await despacharAlCerebro(conversation.id, organizationId, committed.message.id);
+  }
 }
 
 function toDate(timestamp: string): Date {

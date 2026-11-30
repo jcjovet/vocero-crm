@@ -93,35 +93,39 @@ vi.mock("@/lib/db", async (importOriginal) => {
   let seq = 0;
   return {
     ...original,
-    getDb: () => ({
-      select: () => {
-        const rows = h.selectRows.shift() ?? [];
-        return chain(() => rows);
-      },
-      insert: (table: unknown) => {
-        let values: Record<string, unknown> = {};
-        const c = chain(() => [
-          {
-            createdAt: new Date("2026-10-21T12:00:00Z"),
-            waTimestamp: null,
-            error: null,
-            aiGenerated: false,
-            origin: "operator",
-            mediaAssetId: null,
-            replyToWaMessageId: null,
-            ...values,
-            id: values.id ?? `row_${++seq}`,
-          },
-        ]);
-        c.values = (v: Record<string, unknown>) => {
-          values = v;
-          h.inserts.push({ table, values: v });
+    getDb: () => {
+      const dbMock = {
+        select: () => {
+          const rows = h.selectRows.shift() ?? [];
+          return chain(() => rows);
+        },
+        insert: (table: unknown) => {
+          let values: Record<string, unknown> = {};
+          const c = chain(() => [
+            {
+              createdAt: new Date("2026-10-21T12:00:00Z"),
+              waTimestamp: null,
+              error: null,
+              aiGenerated: false,
+              origin: "operator",
+              mediaAssetId: null,
+              replyToWaMessageId: null,
+              ...values,
+              id: values.id ?? `row_${++seq}`,
+            },
+          ]);
+          c.values = (v: Record<string, unknown>) => {
+            values = v;
+            h.inserts.push({ table, values: v });
+            return c;
+          };
           return c;
-        };
-        return c;
-      },
-      update: () => chain(() => []),
-    }),
+        },
+        update: () => chain(() => []),
+        transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn(dbMock),
+      };
+      return dbMock;
+    },
   };
 });
 

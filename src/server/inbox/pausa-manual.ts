@@ -15,12 +15,16 @@ import { publish } from "@/server/events/bus";
  *
  * Devuelve true si esta llamada fue la que pausó.
  */
+export type DbExecutor = Pick<ReturnType<typeof getDb>, "select" | "insert" | "update">;
+
 export async function pausarIaPorRespuestaManual(
   organizationId: string,
-  conversationId: string
+  conversationId: string,
+  executor?: DbExecutor
 ): Promise<boolean> {
   const ahora = new Date();
-  const paused = await getDb()
+  const db = executor ?? getDb();
+  const paused = await db
     .update(schema.conversation)
     .set({
       aiEnabled: false,

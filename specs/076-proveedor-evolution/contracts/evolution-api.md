@@ -112,17 +112,20 @@ Desconecta la sesión de WhatsApp en Evolution (`/instance/logout/{instanceName}
 ## 3. Contrato del Webhook Público
 
 ### `POST /api/webhooks/evolution/[webhookToken]`
-- **Superficie apagada**: Si `!evolutionEnabled()` → `404` sin cuerpo.
-- **Capa 1 (Token de ruta)**: `isValidWebhookToken(webhookToken, env.EVOLUTION_WEBHOOK_TOKEN)` (token dedicado; no reutilizar `META_WEBHOOK_VERIFY_TOKEN`). Si falta configurado o no coincide → `404`.
-- **Capa 2 (Autenticación de entrega)**:
-  1. Lee `rawBody` y parsea JSON. Si el JSON es inválido → `200 { "received": true }` (evita bucles de reintento infinitos).
-  2. Extrae `instanceName` de `payload.instance`. Si falta → `200 { "received": true, "ignored": true }`.
-  3. Busca `evolution_credentials` por `instanceName`. Si no existe instancia registrada en Vocero → `200 { "received": true, "ignored": true }` con log de advertencia (sin secretos).
-  4. Compara la cabecera `x-vocero-webhook-secret` (o `authorization` Bearer) usando `safeEqual` contra el `webhookSecret` descifrado de esa instancia. Si no coincide → `401`.
+- **Superficie apagada**: Si `!evolutionEnabled()` → **`404` sin cuerpo**.
+- **Capa 1 (Token de ruta)**: `isValidWebhookToken(webhookToken, env.EVOLUTION_WEBHOOK_TOKEN)` (token dedicado validado en tiempo constante; jamás reutiliza `META_WEBHOOK_VERIFY_TOKEN` ni `EVOLUTION_API_KEY`). Si falta configurado o no coincide → **`404` sin cuerpo**.
+- **Capa 2 (Tamaño, formato y autenticación de entrega)**:
+  1. Lee el cuerpo crudo con límite máximo de **1 MiB** (`1 048 576` bytes; excedido → **`413`**).
+  2. Parsea JSON y valida envelope estricto (`event` no vacío, `instance` válido `[a-zA-Z0-9_-]{3,64}`, `data` presente; si falla → **`400`**).
+  3. Busca `evolution_credentials` exclusivamente por `envelope.instance` (nunca confía en `organizationId` externo; si falla PostgreSQL → **`503`**).
+  4. Verifica en tiempo constante (`safeEqual`) la cabecera `x-vocero-webhook-secret` o `Authorization: Bearer <webhookSecret>` contra el `webhookSecret` descifrado de esa instancia (jamás acepta `apikey` del body ni `EVOLUTION_API_KEY`). Si no existe instancia registrada o el secreto no coincide → **`401` uniforme** (sin enumeración de tenants ni secretos en logs).
+  5. Si el payload incluye `instanceId` y difiere del `instanceId` registrado localmente → **`401`**.
 - **Persistencia durable (047)**:
-  - Llama a `recibirEvento("evolution", payload, rawBody, "evolution-webhook")`.
-  - Si no puede guardar en Postgres → `503 { "received": false }`.
-  - Si guarda (`webhook_event` con `fuente = "evolution"`) → `200 { "received": true }` y procesa asíncronamente en `after()`.
+  - Llama a `recibirEvento("evolution", payload, rawBody, "evolution-webhook")` (si `resolverOrganizacion` no resuelve instancia → **`401`**).
+  - Si no puede guardar en Postgres → **`503 { "received": false }`** sin procesar en `after()`.
+  - Si guarda (`webhook_event` con `fuente = "evolution"`, sin migración extra ya que la columna PostgreSQL es `text NOT NULL`) → **`200 { "received": true }`** y procesa asíncronamente en `after()` (deduplicando entregas idénticas por `huella`).
+- **Contrato de configuración remota (sin activación automática en Fase 3)**:
+  - `buildEvolutionWebhookConfig` prepara `{ enabled: true, url: "${APP_BASE_URL}/api/webhooks/evolution/${EVOLUTION_WEBHOOK_TOKEN}", byEvents: false, base64: false, headers: { "x-vocero-webhook-secret": webhookSecret }, events: ["MESSAGES_UPSERT", "MESSAGES_UPDATE", "MESSAGES_EDITED", "CONNECTION_UPDATE", "QRCODE_UPDATED", "CONTACTS_UPSERT", "CONTACTS_UPDATE"] }` (nunca usa `jwt_key`). Su activación en instancias reales queda pendiente de entorno autorizado.
 
 ---
 
@@ -229,4 +232,20 @@ Todos los endpoints de administración de instancias y configuración de webhook
   - **QR inicial en `/instance/create`**: si la sesión Baileys aún no emite el QR al responder HTTP, `qrcode` puede llegar con `count: 0` y strings vacíos (`""`), requiriendo consulta subsecuente a `GET /instance/connect/{instanceName}` o evento `QRCODE_UPDATED`.
   - **Whitespace en `instanceName`**: `v2.3.7` presenta un bug documentado si `instanceName` contiene espacios al inicio o al final (`404` en operaciones posteriores); el cliente rechaza cualquier nombre fuera de `[a-zA-Z0-9_-]{3,64}`.
   - **Comportamiento de `DELETE /instance/logout` repetido**: verificar si Evolution `v2.3.7` responde `200`, `400` o `404` cuando se invoca `logout` sobre una instancia que ya quedó en estado `close` tras un fallo parcial de `deleteInstance`.
-  - **Payloads reales en vivo de webhooks/mensajería**: confirmar exactamente eventos `messages.upsert`, `messages.update`, `connection.update`, `qrcode.updated` y descarga multimedia en Fase 3 antes de habilitar tráfico productivo.
+  - **Estado de verificación real de fuentes `v2.3.7` (Fases 3 y 3.1)**:
+    - *Sin acceso directo al código fuente raw de `evoapicloud/evolution-api:v2.3.7`*: en este entorno de desarrollo no se descargó ni leyó directamente ningún archivo fuente upstream de Evolution API.
+    - *Resúmenes y referencias externas previas (`doc.evolution-api.com`, issues públicos)*: envelope `{ event, instance, data, destination?, server_url?, apikey? }`, configuración `headers` / `byEvents` / `base64: false`, nombres de eventos `messages.upsert`, `messages.update`, `connection.update`, `qrcode.updated`, `contacts.upsert`, `contacts.update` y comportamiento documentado de `@lid` / `pushName: ""` (`#2426`, Baileys v7).
+    - *Hipótesis provisionales implementadas con tolerancia defensiva*: variantes objeto/arreglo de `messages.update`, estructuras `editedMessage` vs `protocolMessage` en `messages.edited`, campos alternativos `remoteJidAlt` / `senderPn` / `participantAlt` para `@lid`, y contratos salientes/multimedia pendientes de Fase 4.
+    - *Pendiente de verificación en vivo*: captura e inspección de tráfico webhook real generado por `evoapicloud/evolution-api:v2.3.7` antes de habilitar producción.
+
+### Reglas operativas de webhooks, sanitización, atomicidad y fuera de orden (Fase 3.1)
+
+- **Sanitización previa a PostgreSQL (`webhook-auth.ts` + `route.ts`)**: antes de invocar `recibirEvento("evolution", ...)`, el sobre pasa por una lista blanca por tipo de evento que elimina incondicionalmente `apikey`, `destination`, `server_url`, cabeceras de autenticación, `base64`, `code`, `pairingCode`, `mediaKey`, `url`, `directPath`, `jpegThumbnail` y cualquier metadato externo. `rawBody` solo vive en memoria para calcular `huella = sha256(rawBody)`. En proxy inverso (Nginx/Caddy/Traefik), ocultar o redactar el segmento `/api/webhooks/evolution/[webhookToken]` de access logs.
+- **Identidad verificada en servidor (`_voceroAuth`) y conexiones reemplazadas**: tras validar token de ruta y secreto individual contra PostgreSQL, el servidor adjunta `_voceroAuth: { credentialId, organizationId, instanceName, instanceId, receivedAt }`. El procesador exige coincidencia vigente antes de escribir mensajes/contactos y dentro del lock transaccional de `connection.update`. Eventos pendientes de una instancia eliminada o recreada (nuevo `credentialId` o `instanceId` ausente/distinto) se descartan limpiamente. Las filas heredadas pre-3.1 sin `_voceroAuth` nunca se rellenan retroactivamente y se rechazan si `creds.createdAt > row.createdAt` o cambia `organizationId`.
+- **Mensajes de visualización única (`viewOnce`)**: todo mensaje `viewOnceMessage`, `viewOnceMessageV2`, `viewOnceMessageV2Extension` o con `viewOnce: true` a cualquier profundidad se colapsa antes de persistir y entra como `sin_vista` (`type: "view_once"`, `text: null`, `media: null`, `despertar: false`) sin `media_asset` ni `evolutionKey`.
+- **Atomicidad de ingesta compartida (`src/server/inbox/ingest.ts`)**: `INSERT message ... ON CONFLICT DO NOTHING`, inserción/enlace de `media_asset`, `UPDATE conversation` (`unreadCount`, timestamps) y `onLeadActivity` / `pausarIaPorRespuestaManual` ejecutan dentro de una transacción corta de Postgres. `ensureAssetAvailable`, `publish()` SSE y `despacharAlCerebro()` corren post-commit (los efectos externos post-commit no son exactly-once ante caída posterior al commit).
+- **Desactivación (`EVOLUTION=off`)**: ruta devuelve `404`; `tomarPendientes` y `tomarEvento` excluyen filas `"evolution"` sin incrementar `attempts` ni bloquear canales activos (conservando purga máxima a 30 días), y al volver a `EVOLUTION=on` reanudan bajo verificación vigente.
+- **Eventos fuera de orden**:
+  - `messages.update`, reacciones y ediciones en Evolution lanzan `MissingTargetMessageError` solo durante `attempts <= 2` y antigüedad `<= 10 min`, permitiendo diferimiento acotado vía `webhook_event` y expirando graciosamente después sin bloquear en `agotado`. En `messages.upsert` con múltiples ítems se procesan primero mensajes y después reacciones/ediciones.
+  - Limitación asumida en `connection.update` (sin migración de columna `connection_event_at`): se rechazan eventos con `date_time < creds.createdAt` o menor al watermark en memoria por `credentialId`, el cual se reinicia si se reinicia el proceso Node.js.
+  - Identidad JID/LID: prioridad `remoteJidAlt` > `senderPn` > `participantAlt` y unificación por `waUserId = lid:<id>`; sin tabla de alias persistente, un contacto que escriba primero por teléfono puro y luego por `@lid` sin alternativo generará hilos separados.

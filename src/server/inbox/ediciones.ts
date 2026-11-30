@@ -1,8 +1,9 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { getDb, schema } from "@/lib/db";
 import { scoped } from "@/lib/db/tenant";
 import { publish } from "@/server/events/bus";
-import { resolveIdentity } from "@/server/inbox/identity";
+import { resolveIdentity, type ResolvedIdentity } from "@/server/inbox/identity";
+import { MissingTargetMessageError } from "@/server/inbox/status";
 import type {
   WebhookMediaPayload,
   WebhookMessage,
@@ -66,23 +67,28 @@ export function debeAplicarse(editadoEn: Date | null, fecha: Date): boolean {
   return !editadoEn || fecha.getTime() >= editadoEn.getTime();
 }
 
-/**
- * Aplica una edición del cliente (webhook `messages`) o del negocio desde el
- * teléfono (eco). `quien` decide qué mensajes puede tocar: el cliente solo
- * sus entrantes, el negocio solo sus salientes. Siempre dentro de la
- * organización que resolvió el número y en conversaciones de WhatsApp.
- */
-export async function registrarEdicionWhatsApp(
-  organizationId: string,
-  msg: WebhookMessage,
-  quien: { tipo: "cliente"; contacts: WebhookValue["contacts"] } | { tipo: "negocio" }
-): Promise<void> {
+export async function aplicarEdicionWhatsApp(params: {
+  organizationId: string;
+  targetWaMessageIds: string[];
+  texto: string;
+  esPie: boolean;
+  fecha: Date;
+  quien: { tipo: "cliente"; actorIdentity: ResolvedIdentity | null } | { tipo: "negocio" };
+  logId: string;
+  throwIfMissing?: boolean;
+}): Promise<void> {
+  const {
+    organizationId,
+    targetWaMessageIds,
+    texto,
+    esPie: esPieInput,
+    fecha,
+    quien,
+    logId,
+    throwIfMissing,
+  } = params;
   try {
-    const edicion = extraerEdicion(msg);
-    if (!edicion) {
-      console.warn(`[ediciones] edición ${msg.id} sin mensaje original o sin texto: ignorada`);
-      return;
-    }
+    if (targetWaMessageIds.length === 0) return;
     const db = getDb();
     const [fila] = await db
       .select({
@@ -110,19 +116,22 @@ export async function registrarEdicionWhatsApp(
           schema.message.organizationId,
           organizationId,
           and(
-            eq(schema.message.waMessageId, edicion.originalId),
+            inArray(schema.message.waMessageId, targetWaMessageIds),
             eq(schema.conversation.channel, "whatsapp")
           )
         )
       )
       .limit(1);
     if (!fila) {
-      console.log(`[ediciones] edición ${msg.id} de un mensaje que no está en el CRM: ignorada`);
+      if (throwIfMissing) {
+        throw new MissingTargetMessageError("edit", targetWaMessageIds);
+      }
+      console.log(`[ediciones] edición ${logId} de un mensaje que no está en el CRM: ignorada`);
       return;
     }
 
     if (quien.tipo === "cliente") {
-      const id = resolveIdentity(msg, quien.contacts);
+      const id = quien.actorIdentity;
       const esElAutor =
         fila.message.direction === "in" &&
         !!id &&
@@ -130,18 +139,18 @@ export async function registrarEdicionWhatsApp(
           (!!id.phone && id.phone === fila.contact.phone) ||
           (!!id.waUserId && id.waUserId === fila.contact.waUserId));
       if (!esElAutor) {
-        console.warn(`[ediciones] edición ${msg.id} de alguien que no es el autor: ignorada`);
+        console.warn(`[ediciones] edición ${logId} de alguien que no es el autor: ignorada`);
         return;
       }
     } else if (fila.message.direction !== "out") {
-      console.warn(`[ediciones] eco de edición ${msg.id} sobre un mensaje del cliente: ignorado`);
+      console.warn(`[ediciones] eco de edición ${logId} sobre un mensaje del cliente: ignorado`);
       return;
     }
 
-    if (!debeAplicarse(fila.message.editedAt, edicion.fecha)) return;
+    if (!debeAplicarse(fila.message.editedAt, fecha)) return;
 
     const assetId = fila.message.mediaAssetId;
-    const esPie = edicion.esPie && !!assetId;
+    const esPie = esPieInput && !!assetId;
     let textoAntes: string | null = fila.message.text;
     let caption: string | null = null;
     if (esPie) {
@@ -153,7 +162,7 @@ export async function registrarEdicionWhatsApp(
         )
         .limit(1);
       textoAntes = asset?.caption ?? null;
-      caption = edicion.texto;
+      caption = texto;
       await db
         .update(schema.mediaAsset)
         .set({ caption, updatedAt: new Date() })
@@ -165,10 +174,10 @@ export async function registrarEdicionWhatsApp(
     // Se guarda la PRIMERA versión: es la que el equipo pudo haber leído y
     // contestado. Las ediciones siguientes solo cambian el texto vigente.
     const originalText = fila.message.editedAt ? fila.message.originalText : textoAntes;
-    const text = esPie ? fila.message.text : edicion.texto;
+    const text = esPie ? fila.message.text : texto;
     await db
       .update(schema.message)
-      .set({ text, editedAt: edicion.fecha, originalText })
+      .set({ text, editedAt: fecha, originalText })
       .where(
         scoped(schema.message.organizationId, organizationId, eq(schema.message.id, fila.message.id))
       );
@@ -180,11 +189,42 @@ export async function registrarEdicionWhatsApp(
         messageId: fila.message.id,
         text,
         caption,
-        editedAt: edicion.fecha.toISOString(),
+        editedAt: fecha.toISOString(),
         originalText,
       },
     });
   } catch (err) {
-    console.error(`[ediciones] no se pudo registrar la edición ${msg.id}:`, err);
+    if (err instanceof MissingTargetMessageError) throw err;
+    console.error(`[ediciones] no se pudo registrar la edición ${logId}:`, err);
   }
+}
+
+/**
+ * Aplica una edición del cliente (webhook `messages`) o del negocio desde el
+ * teléfono (eco). `quien` decide qué mensajes puede tocar: el cliente solo
+ * sus entrantes, el negocio solo sus salientes. Siempre dentro de la
+ * organización que resolvió el número y en conversaciones de WhatsApp.
+ */
+export async function registrarEdicionWhatsApp(
+  organizationId: string,
+  msg: WebhookMessage,
+  quien: { tipo: "cliente"; contacts: WebhookValue["contacts"] } | { tipo: "negocio" }
+): Promise<void> {
+  const edicion = extraerEdicion(msg);
+  if (!edicion) {
+    console.warn(`[ediciones] edición ${msg.id} sin mensaje original o sin texto: ignorada`);
+    return;
+  }
+  await aplicarEdicionWhatsApp({
+    organizationId,
+    targetWaMessageIds: [edicion.originalId],
+    texto: edicion.texto,
+    esPie: edicion.esPie,
+    fecha: edicion.fecha,
+    quien:
+      quien.tipo === "cliente"
+        ? { tipo: "cliente", actorIdentity: resolveIdentity(msg, quien.contacts) }
+        : { tipo: "negocio" },
+    logId: msg.id,
+  });
 }

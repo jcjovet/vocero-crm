@@ -112,7 +112,7 @@ const nonEmptyOrNull = (v: string | null | undefined): string | null => {
   return trimmed ? trimmed : null;
 };
 
-const INSTANCE_NAME_RE = /^[a-zA-Z0-9_-]{3,64}$/;
+export const INSTANCE_NAME_RE = /^[a-zA-Z0-9_-]{3,64}$/;
 
 function assertValidInstanceName(instanceName: string): string {
   if (!INSTANCE_NAME_RE.test(instanceName)) {

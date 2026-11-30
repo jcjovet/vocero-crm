@@ -8,6 +8,8 @@ import { getMessengerCredentialsByPageId } from "@/server/messenger/credentials"
 import { normalizeMetaPagePayload } from "@/server/messenger/ingest";
 import { zernioTargetChannel } from "@/server/zernio/dispatch";
 import { findZernioConnection } from "@/server/zernio/conexiones";
+import { getEvolutionCredentialsByInstanceName } from "@/server/evolution/credentials";
+import { evolutionWebhookEnvelopeSchema } from "@/server/evolution/webhook-auth";
 import type { ZernioEvent } from "@/server/zernio";
 import type { FuenteWebhook } from "./eventos";
 
@@ -27,6 +29,9 @@ export type Buscadores = {
   porIgUserId: (id: string) => Promise<{ organizationId: string } | null>;
   porPageId: (id: string) => Promise<{ organizationId: string } | null>;
   porCuentaZernio: (evt: ZernioEvent) => Promise<{ organizationId: string } | null>;
+  porEvolutionInstance?: (
+    instanceName: string
+  ) => Promise<{ organizationId: string } | null>;
 };
 
 const buscadoresReales: Buscadores = {
@@ -40,6 +45,7 @@ const buscadoresReales: Buscadores = {
     const found = await findZernioConnection(canal, evt.account);
     return found ? { organizationId: found.connection.organizationId } : null;
   },
+  porEvolutionInstance: getEvolutionCredentialsByInstanceName,
 };
 
 /** La primera organización que se resuelva: una entrega trae una sola cuenta. */
@@ -80,6 +86,14 @@ export async function resolverOrganizacion(
       );
     case "zernio": {
       const found = await b.porCuentaZernio(payload as ZernioEvent);
+      return found?.organizationId ?? null;
+    }
+    case "evolution": {
+      const parsed = evolutionWebhookEnvelopeSchema.safeParse(payload);
+      if (!parsed.success) return null;
+      const buscar =
+        b.porEvolutionInstance ?? buscadoresReales.porEvolutionInstance!;
+      const found = await buscar(parsed.data.instance);
       return found?.organizationId ?? null;
     }
   }

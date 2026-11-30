@@ -4,6 +4,8 @@ import { newId } from "@/lib/db/ids";
 import { graphRequest, MetaApiError, normalizeRecipient } from "@/lib/meta/client";
 import { destinatarioMeta, type Destinatario } from "@/lib/meta/destinatario";
 import { publish } from "@/server/events/bus";
+import { getEvolutionConnectionSummary } from "@/server/evolution/credentials";
+import { evolutionEnabled } from "@/server/evolution/flag";
 import {
   getCredentialsByOrg,
   markReconnectRequired,
@@ -299,6 +301,16 @@ async function prepareSend(
       recipient: ttRecipient,
       tiktok: ttCreds,
     };
+  }
+
+  // 076 (Fase 3): mientras el transporte saliente de Evolution API esté pendiente
+  // de Fase 4, impedir explícitamente que una organización Evolution intente
+  // enviar por el transporte Meta Cloud API o falle con errores confusos de Meta.
+  if (evolutionEnabled() && (await getEvolutionConnectionSummary(organizationId))) {
+    throw new SendError(
+      "not_connected",
+      "Esta organización utiliza Evolution API; el transporte de salida se habilitará en Fase 4"
+    );
   }
 
   // El nucleo no decide la politica: la consulta. WhatsApp exige plantilla

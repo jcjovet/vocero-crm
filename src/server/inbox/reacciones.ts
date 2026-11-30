@@ -14,7 +14,8 @@ import {
 } from "@/lib/reacciones";
 import { publish } from "@/server/events/bus";
 import { isChannelEnabled } from "@/server/channels/enabled";
-import { FB_PREFIX, IG_PREFIX, resolveIdentity } from "@/server/inbox/identity";
+import { resolveIdentity, type ResolvedIdentity, FB_PREFIX, IG_PREFIX } from "@/server/inbox/identity";
+import { MissingTargetMessageError } from "@/server/inbox/status";
 import type { WebhookMessage, WebhookValue } from "@/server/inbox/webhook";
 import { replyWindow } from "@/server/inbox/window";
 import { callGraphSend, SendError } from "@/server/inbox/send";
@@ -176,6 +177,59 @@ async function mensajePorIdPlataforma(
 }
 
 /**
+ * Núcleo compartido de reacciones entrantes/manuales para WhatsApp (Meta y Evolution).
+ * Jamás lanza: una reacción rara no tumba el webhook.
+ */
+export async function aplicarReaccionWhatsApp(params: {
+  organizationId: string;
+  targetWaMessageIds: string[];
+  actorIdentity: ResolvedIdentity | null;
+  emoji: string;
+  esNegocio?: boolean;
+  logId: string;
+  throwIfMissing?: boolean;
+}): Promise<void> {
+  const { organizationId, targetWaMessageIds, actorIdentity, emoji, logId, throwIfMissing } =
+    params;
+  try {
+    if (targetWaMessageIds.length === 0) return;
+    const fila = await mensajePorIdPlataforma(organizationId, targetWaMessageIds, "whatsapp");
+    if (!fila) {
+      if (throwIfMissing) {
+        throw new MissingTargetMessageError("reaction", targetWaMessageIds);
+      }
+      console.log(`[reacciones] reacción a un mensaje que no está en el CRM (${logId}): ignorada`);
+      return;
+    }
+    if (!params.esNegocio) {
+      // Solo el cliente de ESA conversación reacciona a sus mensajes.
+      const esElCliente =
+        !!actorIdentity &&
+        (actorIdentity.identity === fila.contact.waIdentity ||
+          (!!actorIdentity.phone &&
+            !!fila.contact.phone &&
+            normalizeMx(fila.contact.phone) === actorIdentity.phone) ||
+          (!!actorIdentity.waUserId && actorIdentity.waUserId === fila.contact.waUserId));
+      if (!esElCliente) {
+        console.warn(`[reacciones] reacción ${logId} de alguien que no es el cliente de la conversación: ignorada`);
+        return;
+      }
+    }
+    await guardarReaccion({
+      organizationId,
+      conversationId: fila.conversation.id,
+      messageId: fila.message.id,
+      actor: params.esNegocio ? "equipo" : "cliente",
+      emoji,
+      userId: null,
+    });
+  } catch (err) {
+    if (err instanceof MissingTargetMessageError) throw err;
+    console.error(`[reacciones] no se pudo registrar la reacción ${logId}:`, err);
+  }
+}
+
+/**
  * Reacción del cliente por WhatsApp (mensaje `type: "reaction"` del webhook).
  * Jamás lanza: una reacción rara no tumba el webhook.
  */
@@ -184,36 +238,16 @@ export async function registrarReaccionWhatsApp(
   msg: WebhookMessage,
   contacts: WebhookValue["contacts"]
 ): Promise<void> {
-  try {
-    const objetivo = msg.reaction?.message_id;
-    if (!objetivo) return;
-    const fila = await mensajePorIdPlataforma(organizationId, [objetivo], "whatsapp");
-    if (!fila) {
-      console.log(`[reacciones] reacción a un mensaje que no está en el CRM (${msg.id}): ignorada`);
-      return;
-    }
-    // Solo el cliente de ESA conversación reacciona a sus mensajes.
-    const quien = resolveIdentity(msg, contacts);
-    const esElCliente =
-      !!quien &&
-      (quien.identity === fila.contact.waIdentity ||
-        (!!quien.phone && !!fila.contact.phone && normalizeMx(fila.contact.phone) === quien.phone) ||
-        (!!quien.waUserId && quien.waUserId === fila.contact.waUserId));
-    if (!esElCliente) {
-      console.warn(`[reacciones] reacción ${msg.id} de alguien que no es el cliente de la conversación: ignorada`);
-      return;
-    }
-    await guardarReaccion({
-      organizationId,
-      conversationId: fila.conversation.id,
-      messageId: fila.message.id,
-      actor: "cliente",
-      emoji: msg.reaction?.emoji ?? "",
-      userId: null,
-    });
-  } catch (err) {
-    console.error(`[reacciones] no se pudo registrar la reacción ${msg.id}:`, err);
-  }
+  const objetivo = msg.reaction?.message_id;
+  if (!objetivo) return;
+  await aplicarReaccionWhatsApp({
+    organizationId,
+    targetWaMessageIds: [objetivo],
+    actorIdentity: resolveIdentity(msg, contacts),
+    emoji: msg.reaction?.emoji ?? "",
+    esNegocio: false,
+    logId: msg.id,
+  });
 }
 
 /**

@@ -1,5 +1,7 @@
 import { and, eq } from "drizzle-orm";
 import { getDb, schema } from "@/lib/db";
+import { getEvolutionConnectionSummary } from "@/server/evolution/credentials";
+import { evolutionEnabled } from "@/server/evolution/flag";
 import { encolarDespacho } from "@/server/dispatch/outbox";
 import { iniciarWorker, programarTanda } from "@/server/dispatch/worker";
 
@@ -44,6 +46,13 @@ export async function despacharAlCerebro(
     // ingesta, pero una conversación de prueba no sale del CRM por ningún
     // camino.
     if (!conv.aiEnabled || conv.handoffAt || conv.isTest) return;
+
+    // 076 (Fase 3): el transporte saliente de Evolution se implementa en Fase 4;
+    // mientras tanto no despachamos turnos automáticos para organizaciones Evolution.
+    if (evolutionEnabled()) {
+      const evo = await getEvolutionConnectionSummary(organizationId);
+      if (evo) return;
+    }
 
     const [perfil] = await getDb()
       .select({ enabled: schema.agentProfile.enabled })

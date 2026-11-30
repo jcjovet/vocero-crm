@@ -1,3 +1,4 @@
+import { eq } from "drizzle-orm";
 import { z } from "zod";
 import { decryptSecret, encryptSecret } from "@/lib/crypto";
 import { getDb, schema } from "@/lib/db";
@@ -150,6 +151,24 @@ export async function getEvolutionCredentialsByOrg(
     .select()
     .from(schema.evolutionCredentials)
     .where(scoped(schema.evolutionCredentials.organizationId, organizationId))
+    .limit(1);
+
+  return rows[0] ? toDecryptedCredentials(rows[0]) : null;
+}
+
+/**
+ * Busca credenciales descifradas por `instanceName` único en la tabla.
+ * Uso exclusivo de autenticación y enrutamiento de webhooks Evolution en servidor;
+ * jamás confía en un `organizationId` recibido externamente.
+ */
+export async function getEvolutionCredentialsByInstanceName(
+  instanceName: string,
+  db: DbLike = getDb()
+): Promise<EvolutionCredentials | null> {
+  const rows = await db
+    .select()
+    .from(schema.evolutionCredentials)
+    .where(eq(schema.evolutionCredentials.instanceName, instanceName))
     .limit(1);
 
   return rows[0] ? toDecryptedCredentials(rows[0]) : null;

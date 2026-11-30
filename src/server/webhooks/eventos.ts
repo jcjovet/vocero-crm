@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { and, count, desc, eq, inArray, lt, lte, or, sql } from "drizzle-orm";
+import { and, count, desc, eq, inArray, lt, lte, ne, or, sql } from "drizzle-orm";
+import { evolutionEnabled } from "@/server/evolution/flag";
 import { getDb, schema } from "@/lib/db";
 import { newId } from "@/lib/db/ids";
 import { scoped } from "@/lib/db/tenant";
@@ -100,6 +101,9 @@ export async function tomarEvento(
     .where(eq(schema.webhookEvent.id, id))
     .limit(1);
   if (!fila) return null;
+  if (fila.fuente === "evolution" && !evolutionEnabled()) {
+    return null;
+  }
   return reclamar(fila, ahora);
 }
 
@@ -111,21 +115,23 @@ export async function tomarPendientes(
   limite = 10,
   ahora: Date = new Date()
 ): Promise<FilaEvento[]> {
+  const listos = or(
+    and(
+      eq(schema.webhookEvent.status, "pendiente"),
+      lte(schema.webhookEvent.notBefore, ahora)
+    ),
+    and(
+      eq(schema.webhookEvent.status, "en_proceso"),
+      lte(schema.webhookEvent.leasedUntil, ahora)
+    )
+  );
+  const condicion = evolutionEnabled()
+    ? listos
+    : and(ne(schema.webhookEvent.fuente, "evolution"), listos);
   const candidatos = await getDb()
     .select()
     .from(schema.webhookEvent)
-    .where(
-      or(
-        and(
-          eq(schema.webhookEvent.status, "pendiente"),
-          lte(schema.webhookEvent.notBefore, ahora)
-        ),
-        and(
-          eq(schema.webhookEvent.status, "en_proceso"),
-          lte(schema.webhookEvent.leasedUntil, ahora)
-        )
-      )
-    )
+    .where(condicion)
     .orderBy(schema.webhookEvent.notBefore)
     .limit(limite);
   const tomados: FilaEvento[] = [];
@@ -313,6 +319,11 @@ export async function purgar(ahora: Date = new Date()): Promise<number> {
         ),
         and(
           eq(schema.webhookEvent.status, "agotado"),
+          lt(schema.webhookEvent.updatedAt, new Date(ahora.getTime() - RETENCION_AGOTADO_MS))
+        ),
+        and(
+          eq(schema.webhookEvent.fuente, "evolution"),
+          eq(schema.webhookEvent.status, "pendiente"),
           lt(schema.webhookEvent.updatedAt, new Date(ahora.getTime() - RETENCION_AGOTADO_MS))
         )
       )

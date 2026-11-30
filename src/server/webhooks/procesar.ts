@@ -4,8 +4,17 @@ import { processTemplateStatusValue } from "@/server/whatsapp/template-events";
 import { processMetaInstagramPayload } from "@/server/instagram/ingest";
 import { processMetaPagePayload } from "@/server/messenger/ingest";
 import { processZernioPayload } from "@/server/zernio/dispatch";
+import { evolutionEnabled } from "@/server/evolution/flag";
+import { processEvolutionWebhookPayload } from "@/server/evolution/ingest";
 import { lanzarFalloDePrueba } from "@/server/dev/webhook-fallo";
 import type { FuenteWebhook } from "./eventos";
+
+export interface WebhookProcessContext {
+  webhookEventId?: string;
+  organizationId?: string;
+  receivedAt?: Date;
+  attempts?: number;
+}
 
 /**
  * 047 — Quién procesa cada evento guardado. Antes cada ruta llamaba a su
@@ -18,7 +27,8 @@ import type { FuenteWebhook } from "./eventos";
  */
 export async function procesarFuente(
   fuente: FuenteWebhook,
-  payload: unknown
+  payload: unknown,
+  context?: WebhookProcessContext
 ): Promise<void> {
   // Solo con mocks: el arnés E2E inyecta fallos aquí (no-op en producción).
   lanzarFalloDePrueba();
@@ -31,6 +41,9 @@ export async function procesarFuente(
       return processMetaPagePayload(payload);
     case "zernio":
       return processZernioPayload(payload);
+    case "evolution":
+      if (!evolutionEnabled()) return;
+      return processEvolutionWebhookPayload(payload, context);
   }
 }
 

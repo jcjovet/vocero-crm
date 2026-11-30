@@ -231,6 +231,11 @@ export async function ensureAssetAvailable(
   const sourceUrl = sourceUrlOf(asset.payload);
   if (!asset.waMediaId && !sourceUrl) return null;
 
+  // 076: los adjuntos de Evolution usan `waMediaId = "evo:<keyId>"` y su
+  // descarga vía getBase64FromMediaMessage se habilitará en Fase 4; jamás
+  // intentar descargarlos contra Meta Graph API.
+  if (asset.waMediaId?.startsWith("evo:")) return null;
+
   let descargar: () => Promise<{ data: Buffer; mimeType: string | null; fileSize: number }>;
   if (asset.waMediaId) {
     const creds = await getCredentialsByOrg(organizationId);

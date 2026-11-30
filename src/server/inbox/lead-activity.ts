@@ -9,12 +9,18 @@ import type { StageChangeSource } from "@/lib/types";
  * se crea en la primera etapa del pipeline; si lo tiene, se actualiza su
  * última actividad.
  */
+export type LeadActivityDbExecutor = Pick<
+  ReturnType<typeof getDb>,
+  "select" | "insert" | "update"
+>;
+
 export async function onLeadActivity(
   organizationId: string,
   contactId: string,
-  at: Date
+  at: Date,
+  executor?: LeadActivityDbExecutor
 ): Promise<void> {
-  const db = getDb();
+  const db = executor ?? getDb();
 
   const existing = await db
     .select({ id: schema.lead.id })
@@ -30,7 +36,7 @@ export async function onLeadActivity(
     return;
   }
 
-  await createLeadForContact({ organizationId, contactId, at });
+  await createLeadForContact({ organizationId, contactId, at, db });
 }
 
 /**
@@ -52,8 +58,9 @@ export async function createLeadForContact(input: {
   /** Quién dio de alta: el webhook es `sistema`, la captura manual `dueno`. */
   source?: StageChangeSource;
   actorUserId?: string | null;
+  db?: LeadActivityDbExecutor;
 }): Promise<{ id: string; stageId: string } | null> {
-  const db = getDb();
+  const db = input.db ?? getDb();
 
   let stageId = input.stageId;
   if (!stageId) {
@@ -112,6 +119,7 @@ export async function createLeadForContact(input: {
     occurredAt: input.at,
     actorUserId: input.actorUserId ?? null,
     source: input.source ?? "sistema",
+    db,
   });
 
   return creado;

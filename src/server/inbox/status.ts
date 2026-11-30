@@ -22,9 +22,22 @@ export function isUpgrade(current: string, next: string): boolean {
   return n > c;
 }
 
+export class MissingTargetMessageError extends Error {
+  readonly kind: "status" | "reaction" | "edit";
+  readonly targetIds: string[];
+
+  constructor(kind: "status" | "reaction" | "edit", targetIds: string[]) {
+    super(`Mensaje objetivo aún no disponible para ${kind}: ${targetIds.join(",")}`);
+    this.name = "MissingTargetMessageError";
+    this.kind = kind;
+    this.targetIds = targetIds;
+  }
+}
+
 export async function applyStatusUpdate(
   organizationId: string,
-  status: WebhookStatus
+  status: WebhookStatus,
+  options?: { throwIfMissing?: boolean }
 ): Promise<void> {
   const next = status.status;
   if (!(next in STATUS_RANK) && next !== "failed") return; // estado desconocido
@@ -45,7 +58,12 @@ export async function applyStatusUpdate(
     )
     .limit(1);
   const msg = rows[0];
-  if (!msg) return;
+  if (!msg) {
+    if (options?.throwIfMissing) {
+      throw new MissingTargetMessageError("status", [status.id]);
+    }
+    return;
+  }
   if (!isUpgrade(msg.status, next)) return;
 
   const failure = status.errors?.[0];

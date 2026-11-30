@@ -1,4 +1,4 @@
-﻿import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import { getDb, schema } from "@/lib/db";
 import { newId } from "@/lib/db/ids";
 import { scoped } from "@/lib/db/tenant";
@@ -180,8 +180,9 @@ export async function recordLeadCreated(input: {
   occurredAt?: Date;
   actorUserId?: string | null;
   source?: StageChangeSource;
+  db?: Pick<ReturnType<typeof getDb>, "select" | "insert" | "update">;
 }): Promise<void> {
-  const db = getDb();
+  const db = input.db ?? getDb();
   const stage = await db
     .select({
       id: schema.pipelineStage.id,

@@ -27,6 +27,10 @@ export async function recibirEvento(
   try {
     organizationId = await resolverOrganizacion(fuente, payload);
     if (!organizationId) {
+      if (fuente === "evolution") {
+        // 076: jamás aceptar ni procesar eventos de instancias Evolution desconocidas.
+        return Response.json({ received: false }, { status: 401 });
+      }
       after(async () => {
         try {
           await procesarFuente(fuente, payload);
