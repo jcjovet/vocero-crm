@@ -1,13 +1,13 @@
 # Contratos de API y Transporte: Proveedor Evolution API (`076`)
 
-**Spec**: [spec.md](../spec.md) · **Plan**: [plan.md](../plan.md)
+**Spec**: [spec.md](../spec.md) · **Plan**: [plan.md](../plan.md) · **Versión objetivo**: `evoapicloud/evolution-api:v2.3.7`
 
 ---
 
 ## 1. Contratos internos de configuración (`/api/settings/evolution/*`)
 
 Todos los endpoints bajo `/api/settings/evolution/*`:
-- Responden **`404` sin cuerpo** si `evolutionEnabled()` es `false` (`EVOLUTION` no es `"on"`). Si `EVOLUTION=on` pero faltan `EVOLUTION_API_URL` o `EVOLUTION_API_KEY` al operar contra Evolution, responden error de configuración/disponibilidad (`503 evolution_unavailable`).
+- Responden **`404` sin cuerpo** si `evolutionEnabled()` es `false` (`EVOLUTION` no es `"on"`) o si la configuración del servidor (`EVOLUTION_API_URL`, `EVOLUTION_API_KEY`) está incompleta o es inválida, sin emitir solicitudes remotas.
 - Requieren sesión autenticada (`withAuth`). Las operaciones de escritura exigen `canConfigure(session.role)` (`403 forbidden` en caso contrario).
 - Nunca devuelven `EVOLUTION_API_KEY`, `token` descifrado ni `webhookSecret` descifrado.
 
@@ -192,3 +192,41 @@ export interface WhatsAppTransport {
   - `POST /api/bot/typing` y `GET /api/bot/media/[mediaId]` resuelven el transporte activo por `organizationId` en lugar de exigir `meta_credentials`.
 - **Despacho (`specs/021`)**: El evento enviado a `BRAIN_DISPATCH_URL` conserva exactamente su forma y firma HMAC (`armarEvento` en `src/server/brains/contract.ts`). Para media entrante de Evolution, `mediaId` viaja como `asset.id` (`ma_...`) o `evo:...`, descargable vía `GET /api/bot/media/{mediaId}` sin que el cerebro conozca si detrás hay Meta o Evolution.
 - **SSE (`GET /api/events`)**: Mantiene todos los eventos existentes (`message.new`, `message.status`, `message.media`, `message.updated`, `reaction.updated`, `conversation.updated`) y añade eventos opcionales de configuración (`whatsapp.qr`, `whatsapp.connection`) consumidos por `EvolutionWizard`.
+
+---
+
+## 5. Contratos verificados contra Evolution API `v2.3.7`
+
+Todos los endpoints de administración de instancias y configuración de webhooks usan el header `apikey: <EVOLUTION_API_KEY>` (Global API Key). El token individual de instancia (`hash`) se cifra en reposo para rutas operativas de mensajería/chat.
+
+| Operación | Método y ruta `v2.3.7` | Request / Parámetros | Respuesta verificada `v2.3.7` |
+|---|---|---|---|
+| Crear instancia | `POST /instance/create` | `{ instanceName, qrcode: true, integration: "WHATSAPP-BAILEYS", number?, webhook? }` (`instanceName` sin espacios `[a-zA-Z0-9_-]{3,64}`) | `{ instance: { instanceName, instanceId, integration, webhookWaBusiness, accessTokenWaBusiness, status }, hash: "<token>", webhook?, settings?, qrcode?: { count, base64, code, pairingCode? } }` |
+| Obtener QR / Pairing | `GET /instance/connect/{instanceName}` (`?number=` opcional) | Query `number` solo dígitos (`7–15`) | Desconectado: `{ pairingCode, code, base64, count }`. Ya conectado: `{ instance: { instanceName, state: "open" } }` |
+| Consultar instancia | `GET /instance/fetchInstances?instanceName={instanceName}` | Query `instanceName` exacto | Arreglo de instancias (`id`/`instanceId`, `name`/`instanceName`, `connectionStatus`, `ownerJid`, `profileName`; `token` oculto salvo `AUTHENTICATION_EXPOSE_IN_FETCH_INSTANCES=true`) |
+| Estado de conexión | `GET /instance/connectionState/{instanceName}` | — | `{ instance: { instanceName, state: "open" \| "connecting" \| "close" } }` |
+| Configurar webhook | `POST /webhook/set/{instanceName}` | `{ webhook: { enabled, url, byEvents: false, base64: false, headers, events } }` (no usar `jwt_key` en `headers`) | `{ webhook: { instanceName, webhook: { ... } } }` |
+| Cerrar sesión | `DELETE /instance/logout/{instanceName}` | — | `{ status: "SUCCESS", error: false, response: { message: "Instance logged out" } }` |
+| Eliminar instancia | `DELETE /instance/delete/{instanceName}` | — | `{ status: "SUCCESS", error: false, response: { message: "Instance deleted" } }` |
+
+### Garantías operativas, consistencia y límites conocidos (Fase 2.2)
+
+- **Verificación remota obligatoria (sin opt-out)**: Tanto `logoutEvolutionInstanceForOrg` como `deleteEvolutionInstanceForOrg` y `bestEffortRollbackRemote` exigen firma HMAC válida en `instanceName`, `instanceId` local no vacío, consulta exitosa a `GET /instance/fetchInstances?instanceName=...` y coincidencia exacta de `instanceId`. Solo una respuesta HTTP `404` o `200 []` sin coincidencia cuenta como ausencia remota confirmada; respuestas vacías/malformadas (`200 {}`), falta de `instanceId` o fallos de red bloquean cualquier mutación remota o borrado local (`409 remote_identity_unverified` / `409 instance_ownership_mismatch` / `503 evolution_unavailable`). El endpoint HTTP ignora cualquier intento del cliente por omitir esta verificación (`?verifyRemote=false`).
+- **Riesgo residual TOCTOU en Evolution API `v2.3.7`**: La API de Evolution no ofrece una precondición atómica tipo `If-Match: <instanceId>` en `DELETE /instance/logout/{name}` ni en `DELETE /instance/delete/{name}`. Por ello existe una ventana temporal mínima entre `GET /instance/fetchInstances` y el `DELETE` posterior si otro sistema ajeno a Vocero recreara una instancia homónima en ese instante. La mitigación combina `instanceName` derivado por HMAC del `ENCRYPTION_KEY` de este despliegue y el requisito de operar una sola réplica sin acceso externo compartido al mismo `instanceName`.
+- **Consistencia entre PostgreSQL y Evolution API (`COMMIT` incierto y desconexión)**:
+  - En `createEvolutionInstanceForOrg`, los errores previos al `COMMIT` reconsultan PostgreSQL antes de intentar rollback remoto; si el error ocurre durante/después de `COMMIT` o PostgreSQL no responde al reconsultar, jamás se elimina la instancia remota (`503 persistence_uncertain`) y si el registro sí se confirmó se retorna éxito idempotente.
+  - En `deleteEvolutionInstanceForOrg`, un fallo en `fetchInstances`, `logout` o `delete` conserva `evolution_credentials` y retorna error recuperable (`503`). Si `logout` ya cerró la sesión y falla `delete`, el estado local queda en `disconnected` para trazabilidad; si `delete` tuvo éxito pero falla el `DELETE` local (`503 disconnect_persistence_failed`), un reintento detecta ausencia confirmada en Evolution y limpia el registro local idempotentemente. Con `?deleteRemote=false`, `logout` sigue siendo obligatorio antes de borrar la fila local.
+- **Concurrencia inter-proceso y pool `postgres-js`**:
+  - Todas las escrituras críticas (`createEvolutionInstanceForOrg`, `getEvolutionQrForOrg`, `syncEvolutionStatusForOrg`, `logoutEvolutionInstanceForOrg`, `deleteEvolutionInstanceForOrg` y `saveCredentials` de Meta) serializan por organización dentro del proceso (`withOrgLock`) y en PostgreSQL mediante `acquireOrgLockInTx` (`pg_advisory_xact_lock` + `SELECT id FROM organization ... FOR UPDATE`) en transacciones cortas sin HTTP en vuelo.
+  - Se evita `pg_advisory_lock` a nivel de sesión porque `postgres-js` devuelve la conexión en `sql.release()` al pool compartido sin emitir `pg_advisory_unlock_all()`, lo que podría filtrar locks entre peticiones.
+  - Limitación asumida: en despliegue multi-réplica sin tabla de leases persistentes, dos instancias de Vocero podrían competir durante el HTTP externo previo a la transacción de cierre/persistencia; **se recomienda desplegar inicialmente una sola réplica de Vocero CRM**.
+- **Migración `0032` obligatoria al arranque (incluso con `EVOLUTION=off`)**:
+  - `saveCredentials`, `PUT /api/settings/whatsapp` y `completarAltaEmbebida` consultan `evolution_credentials` en modo fail-closed sin fallbacks alternativos. Por ello, `drizzle/0032_chunky_jackal.sql` debe haberse ejecutado (`scripts/migrate.mjs` / `pnpm db:migrate`) antes de servir tráfico Meta o Evolution en esta versión. En contenedor/producción, verificar en los logs de arranque que el migrador completó `0032` antes de levantar Next.js.
+
+### Procedimiento administrativo de reconciliación manual y puntos pendientes en vivo (`v2.3.7`)
+- **Instancias huérfanas o `503 persistence_uncertain` / `409 instance_conflict`**: (1) Consultar `GET /api/settings/evolution` y el estado de `evolution_credentials` en PostgreSQL; (2) consultar `GET /instance/fetchInstances?instanceName=<nombre>` en Evolution API con `apikey` global para inspeccionar `id` (`instanceId`), `connectionStatus` y `ownerJid`; (3) si existe fila local con `instanceId: null` (`409 remote_identity_unverified`), verificar propiedad antes de actualizar `instance_id` manualmente o limpiar ambos lados; (4) si no existe fila local tras `persistence_uncertain`/`timeout` y la instancia remota no pertenece a otro entorno, ejecutar `DELETE /instance/logout/<nombre>` y `DELETE /instance/delete/<nombre>` manualmente antes de reintentar.
+- **Pendiente de validar en vivo contra `v2.3.7` (Fases 3–5)**:
+  - **QR inicial en `/instance/create`**: si la sesión Baileys aún no emite el QR al responder HTTP, `qrcode` puede llegar con `count: 0` y strings vacíos (`""`), requiriendo consulta subsecuente a `GET /instance/connect/{instanceName}` o evento `QRCODE_UPDATED`.
+  - **Whitespace en `instanceName`**: `v2.3.7` presenta un bug documentado si `instanceName` contiene espacios al inicio o al final (`404` en operaciones posteriores); el cliente rechaza cualquier nombre fuera de `[a-zA-Z0-9_-]{3,64}`.
+  - **Comportamiento de `DELETE /instance/logout` repetido**: verificar si Evolution `v2.3.7` responde `200`, `400` o `404` cuando se invoca `logout` sobre una instancia que ya quedó en estado `close` tras un fallo parcial de `deleteInstance`.
+  - **Payloads reales en vivo de webhooks/mensajería**: confirmar exactamente eventos `messages.upsert`, `messages.update`, `connection.update`, `qrcode.updated` y descarga multimedia en Fase 3 antes de habilitar tráfico productivo.

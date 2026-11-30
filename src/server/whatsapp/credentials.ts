@@ -3,6 +3,7 @@ import { getDb, schema } from "@/lib/db";
 import { newId } from "@/lib/db/ids";
 import { decryptSecret, encryptSecret } from "@/lib/crypto";
 import { scoped } from "@/lib/db/tenant";
+import { acquireOrgLockInTx, type DbTx } from "@/server/evolution/tx-lock";
 
 export type Credentials = {
   id: string;
@@ -94,6 +95,41 @@ export async function getCredentialsByOrg(
   return rows[0] ? toCredentials(rows[0]) : null;
 }
 
+export class MetaProviderConflictError extends Error {
+  readonly status = 409;
+  readonly code = "provider_already_connected";
+
+  constructor(
+    message = "Desconecta Evolution API antes de conectar WhatsApp Cloud API de Meta."
+  ) {
+    super(message);
+    this.name = "MetaProviderConflictError";
+  }
+}
+
+/**
+ * Comprobación temprana (fuera de transacción) para evitar llamadas remotas
+ * innecesarias a Meta cuando la organización ya tiene Evolution conectado,
+ * incluso si la bandera `EVOLUTION` fue apagada sin desconectar primero.
+ * Falla cerrado si falta el esquema requerido.
+ */
+export async function ensureNoEvolutionCredentials(
+  organizationId: string,
+  db: Pick<ReturnType<typeof getDb> | DbTx, "select"> = getDb()
+): Promise<void> {
+  if (!schema.evolutionCredentials) {
+    throw new Error("Esquema evolutionCredentials no disponible para validar exclusividad");
+  }
+  const rows = await db
+    .select({ id: schema.evolutionCredentials.id })
+    .from(schema.evolutionCredentials)
+    .where(scoped(schema.evolutionCredentials.organizationId, organizationId))
+    .limit(1);
+  if (rows.length > 0) {
+    throw new MetaProviderConflictError();
+  }
+}
+
 export async function saveCredentials(input: {
   organizationId: string;
   wabaId: string;
@@ -105,39 +141,54 @@ export async function saveCredentials(input: {
   verifiedName?: string | null;
 }): Promise<void> {
   const db = getDb();
+  if (typeof db.transaction !== "function") {
+    throw new Error("saveCredentials requiere soporte transaccional de PostgreSQL");
+  }
+  if (!schema.organization || !schema.evolutionCredentials) {
+    throw new Error("Esquema de organización y Evolution requerido en saveCredentials");
+  }
+
   const enc = encryptSecret(input.token);
-  await db
-    .insert(schema.metaCredentials)
-    .values({
-      id: newId("credentials"),
-      organizationId: input.organizationId,
-      wabaId: input.wabaId,
-      messagingAccountId: input.messagingAccountId ?? null,
-      phoneNumberId: input.phoneNumberId,
-      displayPhoneNumber: input.displayPhoneNumber ?? null,
-      verifiedName: input.verifiedName ?? null,
-      tokenCipher: enc.cipher,
-      tokenIv: enc.iv,
-      tokenTag: enc.tag,
-      status: "connected",
-    })
-    .onConflictDoUpdate({
-      target: [schema.metaCredentials.organizationId],
-      set: {
-        wabaId: input.wabaId,
-        ...(input.messagingAccountId !== undefined
-          ? { messagingAccountId: input.messagingAccountId }
-          : {}),
-        phoneNumberId: input.phoneNumberId,
-        displayPhoneNumber: input.displayPhoneNumber ?? null,
-        verifiedName: input.verifiedName ?? null,
-        tokenCipher: enc.cipher,
-        tokenIv: enc.iv,
-        tokenTag: enc.tag,
-        status: "connected",
-        updatedAt: new Date(),
-      },
-    });
+  const values = {
+    id: newId("credentials"),
+    organizationId: input.organizationId,
+    wabaId: input.wabaId,
+    messagingAccountId: input.messagingAccountId ?? null,
+    phoneNumberId: input.phoneNumberId,
+    displayPhoneNumber: input.displayPhoneNumber ?? null,
+    verifiedName: input.verifiedName ?? null,
+    tokenCipher: enc.cipher,
+    tokenIv: enc.iv,
+    tokenTag: enc.tag,
+    status: "connected" as const,
+  };
+  const conflictSet = {
+    wabaId: input.wabaId,
+    ...(input.messagingAccountId !== undefined
+      ? { messagingAccountId: input.messagingAccountId }
+      : {}),
+    phoneNumberId: input.phoneNumberId,
+    displayPhoneNumber: input.displayPhoneNumber ?? null,
+    verifiedName: input.verifiedName ?? null,
+    tokenCipher: enc.cipher,
+    tokenIv: enc.iv,
+    tokenTag: enc.tag,
+    status: "connected" as const,
+    updatedAt: new Date(),
+  };
+
+  await db.transaction(async (tx) => {
+    await acquireOrgLockInTx(tx, input.organizationId);
+    await ensureNoEvolutionCredentials(input.organizationId, tx);
+
+    await tx
+      .insert(schema.metaCredentials)
+      .values(values)
+      .onConflictDoUpdate({
+        target: [schema.metaCredentials.organizationId],
+        set: conflictSet,
+      });
+  });
 }
 
 /**

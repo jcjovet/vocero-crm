@@ -44,6 +44,11 @@ vi.mock("@/lib/auth/session", () => ({
 }));
 vi.mock("@/server/channels/enabled", () => ({ isChannelEnabled: () => false }));
 vi.mock("@/server/whatsapp/credentials", () => ({
+  MetaProviderConflictError: class MetaProviderConflictError extends Error {
+    readonly code = "provider_already_connected";
+    readonly status = 409;
+  },
+  ensureNoEvolutionCredentials: async () => {},
   desconectarCanal: disconnect,
   getCredentialsByOrg: async () => creds.current,
   saveCredentials: save,

@@ -7,8 +7,21 @@ import { beforeAll, describe, expect, it, vi } from "vitest";
 
 const insertedRows: Record<string, unknown>[] = [];
 
-vi.mock("@/lib/db", () => ({
-  getDb: () => ({
+vi.mock("@/lib/db", () => {
+  const txExecutor = {
+    execute: async () => [],
+    select: () => ({
+      from: (table: { __name?: string }) => ({
+        where: () => ({
+          for: () => ({
+            limit: async () =>
+              table.__name === "organization" ? [{ id: "org_1" }] : [],
+          }),
+          limit: async () =>
+            table.__name === "organization" ? [{ id: "org_1" }] : [],
+        }),
+      }),
+    }),
     insert: () => ({
       values: (v: Record<string, unknown>) => {
         insertedRows.push(v);
@@ -17,11 +30,25 @@ vi.mock("@/lib/db", () => ({
         };
       },
     }),
-  }),
-  schema: {
-    metaCredentials: { organizationId: "organization_id" },
-  },
-}));
+  };
+
+  return {
+    getDb: () => ({
+      ...txExecutor,
+      transaction: async <T>(fn: (tx: typeof txExecutor) => Promise<T>) =>
+        fn(txExecutor),
+    }),
+    schema: {
+      organization: { __name: "organization", id: "id" },
+      metaCredentials: { __name: "meta_credentials", organizationId: "organization_id" },
+      evolutionCredentials: {
+        __name: "evolution_credentials",
+        id: "id",
+        organizationId: "organization_id",
+      },
+    },
+  };
+});
 
 beforeAll(() => {
   process.env.APP_BASE_URL = "http://localhost:3000";

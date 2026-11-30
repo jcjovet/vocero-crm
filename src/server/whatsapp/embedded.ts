@@ -3,7 +3,10 @@ import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { getEnv } from "@/lib/env";
 import { graphRequest, MetaApiError } from "@/lib/meta/client";
-import { saveCredentials } from "@/server/whatsapp/credentials";
+import {
+  ensureNoEvolutionCredentials,
+  saveCredentials,
+} from "@/server/whatsapp/credentials";
 import {
   descubrirCuentaDeMensajes,
   registerWebhookForNumber,
@@ -258,6 +261,15 @@ export async function completarAltaEmbebida(input: {
   /** El PIN que ya tenía el número; sin él, se genera uno. */
   pin: string | null;
 }): Promise<ResultadoAlta> {
+  try {
+    await ensureNoEvolutionCredentials(input.organizationId);
+  } catch (err) {
+    if (isProviderConflictError(err)) {
+      throw new EmbeddedSignupError("provider_already_connected", err.message, 409);
+    }
+    throw err;
+  }
+
   const token = await canjearCodigo(input.code);
   const numero = await resolverNumero(token, input.wabaId, input.phoneNumberId);
   const pin = input.pin ?? generarPin();
@@ -266,15 +278,22 @@ export async function completarAltaEmbebida(input: {
   // 065 — Best-effort: sin ella, el dueño la escribe en el formulario manual.
   const messagingAccountId = await descubrirCuentaDeMensajes(input.wabaId, token);
 
-  await saveCredentials({
-    organizationId: input.organizationId,
-    wabaId: input.wabaId,
-    messagingAccountId,
-    phoneNumberId: numero.id,
-    token,
-    displayPhoneNumber: numero.display_phone_number ?? null,
-    verifiedName: numero.verified_name ?? null,
-  });
+  try {
+    await saveCredentials({
+      organizationId: input.organizationId,
+      wabaId: input.wabaId,
+      messagingAccountId,
+      phoneNumberId: numero.id,
+      token,
+      displayPhoneNumber: numero.display_phone_number ?? null,
+      verifiedName: numero.verified_name ?? null,
+    });
+  } catch (err) {
+    if (isProviderConflictError(err)) {
+      throw new EmbeddedSignupError("provider_already_connected", err.message, 409);
+    }
+    throw err;
+  }
 
   const webhook = await registerWebhookForNumber({
     wabaId: input.wabaId,
@@ -294,4 +313,11 @@ export async function completarAltaEmbebida(input: {
     ...(registered && !input.pin ? { generatedPin: pin } : {}),
     webhook,
   };
+}
+
+function isProviderConflictError(err: unknown): err is Error & { code: string } {
+  return (
+    err instanceof Error &&
+    (err as { code?: unknown }).code === "provider_already_connected"
+  );
 }

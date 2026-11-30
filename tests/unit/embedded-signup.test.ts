@@ -33,7 +33,14 @@ vi.mock("@/lib/auth/session", async (original) => ({
   ...(await original<typeof import("@/lib/auth/session")>()),
   requireSession: mocks.session,
 }));
-vi.mock("@/server/whatsapp/credentials", () => ({ saveCredentials: mocks.save }));
+vi.mock("@/server/whatsapp/credentials", () => ({
+  MetaProviderConflictError: class MetaProviderConflictError extends Error {
+    readonly code = "provider_already_connected";
+    readonly status = 409;
+  },
+  ensureNoEvolutionCredentials: async () => {},
+  saveCredentials: mocks.save,
+}));
 vi.mock("@/server/whatsapp/connect", () => ({
   registerWebhookForNumber: mocks.webhook,
   descubrirCuentaDeMensajes: mocks.descubrir,

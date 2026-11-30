@@ -2,6 +2,7 @@ import { z } from "zod";
 import { apiError, parseBody, withAuth } from "@/lib/api";
 import {
   desconectarCanal,
+  ensureNoEvolutionCredentials,
   getCredentialsByOrg,
   saveCredentials,
   tokenLast4,
@@ -61,6 +62,15 @@ export const PUT = withAuth(async (session, req: Request) => {
   const body = await parseBody(req, putSchema);
   if (!body.ok) return body.response;
 
+  try {
+    await ensureNoEvolutionCredentials(session.organizationId);
+  } catch (err) {
+    if (isProviderConflictError(err)) {
+      return apiError(409, "provider_already_connected", err.message);
+    }
+    throw err;
+  }
+
   const check = await testConnection(body.data.phoneNumberId, body.data.token);
   if (!check.ok) {
     const status = check.code === "meta_unavailable" ? 503 : 422;
@@ -72,15 +82,22 @@ export const PUT = withAuth(async (session, req: Request) => {
     body.data
   );
 
-  await saveCredentials({
-    organizationId: session.organizationId,
-    wabaId: body.data.wabaId,
-    messagingAccountId,
-    phoneNumberId: body.data.phoneNumberId,
-    token: body.data.token,
-    displayPhoneNumber: check.displayPhoneNumber,
-    verifiedName: check.verifiedName,
-  });
+  try {
+    await saveCredentials({
+      organizationId: session.organizationId,
+      wabaId: body.data.wabaId,
+      messagingAccountId,
+      phoneNumberId: body.data.phoneNumberId,
+      token: body.data.token,
+      displayPhoneNumber: check.displayPhoneNumber,
+      verifiedName: check.verifiedName,
+    });
+  } catch (err) {
+    if (isProviderConflictError(err)) {
+      return apiError(409, "provider_already_connected", err.message);
+    }
+    throw err;
+  }
 
   const webhook = await registerWebhookForNumber({
     wabaId: body.data.wabaId,
@@ -98,6 +115,13 @@ export const PUT = withAuth(async (session, req: Request) => {
     webhook,
   });
 });
+
+function isProviderConflictError(err: unknown): err is Error & { code: string } {
+  return (
+    err instanceof Error &&
+    (err as { code?: unknown }).code === "provider_already_connected"
+  );
+}
 
 /**
  * 065 — Qué Cuenta de mensajes se guarda: la que vino; si no vino, la ya
