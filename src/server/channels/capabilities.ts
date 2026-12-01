@@ -162,6 +162,46 @@ export function capabilitiesFor(channel: Channel): ChannelCapabilities {
   return CHANNEL_CAPABILITIES[channel] ?? CHANNEL_CAPABILITIES.whatsapp;
 }
 
+export type WhatsAppProviderKind = "meta" | "evolution";
+
+export type ConnectionCapabilities = ChannelCapabilities & {
+  /** ¿Exige o soporta plantillas aprobadas de Meta? */
+  templatesSupported: boolean;
+};
+
+/**
+ * 076 (Fase 4) — Capacidades dinámicas según el canal y el proveedor activo de
+ * WhatsApp (`"meta"` vs `"evolution"`).
+ *
+ * Evolution opera sobre sesión Baileys sin ventana de 24 h ni plantillas
+ * aprobadas de Meta; Meta conserva intactas todas sus restricciones.
+ */
+export function capabilitiesForConnection(
+  channel: Channel,
+  whatsappProvider: WhatsAppProviderKind | null = "meta"
+): ConnectionCapabilities {
+  const base = capabilitiesFor(channel);
+  if (channel === "whatsapp" && whatsappProvider === "evolution") {
+    return {
+      ...base,
+      windowMs: null,
+      outsideWindow: "none",
+      templatesSupported: false,
+    };
+  }
+  return {
+    ...base,
+    templatesSupported: channel === "whatsapp",
+  };
+}
+
+export function windowMsForConnection(
+  channel: Channel,
+  whatsappProvider: WhatsAppProviderKind | null = "meta"
+): number {
+  return capabilitiesForConnection(channel, whatsappProvider).windowMs ?? Number.POSITIVE_INFINITY;
+}
+
 /** Mensaje para el operador cuando la ventana está cerrada, según el canal. */
 export function windowClosedMessage(channel: Channel): string {
   const caps = capabilitiesFor(channel);

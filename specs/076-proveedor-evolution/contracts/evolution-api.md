@@ -249,3 +249,78 @@ Todos los endpoints de administración de instancias y configuración de webhook
   - `messages.update`, reacciones y ediciones en Evolution lanzan `MissingTargetMessageError` solo durante `attempts <= 2` y antigüedad `<= 10 min`, permitiendo diferimiento acotado vía `webhook_event` y expirando graciosamente después sin bloquear en `agotado`. En `messages.upsert` con múltiples ítems se procesan primero mensajes y después reacciones/ediciones.
   - Limitación asumida en `connection.update` (sin migración de columna `connection_event_at`): se rechazan eventos con `date_time < creds.createdAt` o menor al watermark en memoria por `credentialId`, el cual se reinicia si se reinicia el proceso Node.js.
   - Identidad JID/LID: prioridad `remoteJidAlt` > `senderPn` > `participantAlt` y unificación por `waUserId = lid:<id>`; sin tabla de alias persistente, un contacto que escriba primero por teléfono puro y luego por `@lid` sin alternativo generará hilos separados.
+  - **Integración de IA y bots (Fase 4)**:
+    - Por defecto (`EVOLUTION_AI_ENABLED` distinto de `"on"`), las respuestas automáticas por despacho (`despacharAlCerebro`, `red-de-seguridad`, `despertar` en `ingest.ts`) quedan bloqueadas para organizaciones Evolution aunque el agente esté encendido. También se bloquean siempre cuando `EVOLUTION=off` o la conexión no está en `"connected"`.
+    - `/api/bot/context`, `/api/bot/typing`, `/api/bot/messages` y `/api/bot/media/[mediaId]` ya resuelven dinámicamente `WhatsAppTransport` (sin fallback hacia Meta). El recorrido completo está probado únicamente mediante mocks/HTTP simulado.
+
+---
+
+## 6. Contratos HTTP salientes y multimedia en Evolution API `v2.3.7` (Fase 4)
+
+Todos los endpoints del cliente saliente (`src/server/evolution/messages.ts`) utilizan `apikey: <EVOLUTION_API_KEY>`, `redirect: "manual"`, timeout explícito (`AbortSignal`), validación Zod de respuesta, rechazo de HTTP 200 sin `key.id` o con `error: true`, y **cero reintentos automáticos en mutaciones de envío**. Ninguno ha sido ejecutado aún en vivo contra el servidor real.
+
+| Capacidad | Método y ruta objetivo `v2.3.7` | Estado de contraste documental | Estado en Vocero CRM |
+|---|---|---|---|
+| Enviar texto (+ `quoted`) | `POST /message/sendText/{instance}` | Documentado en v2 / `sendMessage.dto.ts` (búsqueda web) | Implementado en `sendEvolutionText`, probado con mocks |
+| Enviar media (`image`, `video`, `document`, `audio`) | `POST /message/sendMedia/{instance}` (`media` base64 puro) | Documentado en v2 / `SendMediaDto` | Implementado en `sendEvolutionMedia`, probado con mocks |
+| Enviar nota de voz PTT | `POST /message/sendWhatsAppAudio/{instance}` (`audio` base64 puro) | Documentado en v2 (`quoted` en `2.3.x`) | Implementado en `sendEvolutionAudio` (Ogg/Opus WebM→Ogg sin FFmpeg) |
+| Descargar media entrante | `POST /chat/getBase64FromMediaMessage/{instance}` | Documentado en v2 / Postman | Implementado en `downloadEvolutionMediaBase64` (`maxBytes`, anti-SVG/HTML, anti-`viewOnce`, reintentos `<= 3`) |
+| Presencia escribiendo | `POST /chat/sendPresence/{instance}` (`presence: "composing"`) | Documentado en v2 (`chat.controller`) | Implementado en `/api/bot/typing` (best-effort) |
+| Marcar leído | `PUT /chat/markMessageAsRead/{instance}` (`readMessages[]`) | Documentado en v2 (`chat.controller`) | Implementado en `/api/bot/typing` (best-effort) |
+| Enviar sticker | `POST /message/sendSticker/{instance}` | **Provisional** (requiere validar formato/peso exacto en v2.3.7) | Implementado en `sendEvolutionSticker` (`image/webp <= 100 KB`) |
+| Enviar ubicación | `POST /message/sendLocation/{instance}` | **Provisional** | Implementado en `sendEvolutionLocation` |
+| Enviar contactos | `POST /message/sendContact/{instance}` (`contact: [{ fullName, wuid?, phoneNumber }]`) | **Provisional** | Implementado en `sendEvolutionContacts` |
+| Enviar/quitar reacción | `POST /message/sendReaction/{instance}` (`{ key, reaction }`) | **Provisional** (confirmar si v2.3.7 exige campo adicional) | Implementado en `sendEvolutionReaction` / `reaccionar` |
+| Plantillas aprobadas Meta | N/A en Evolution (solo Meta Cloud API) | Confirmado exclusivo de Meta | Bloqueado explícitamente (`TemplateError`) para orgs Evolution |
+
+### Reglas de destinatarios, resultados inciertos, `fromMe` y límites asumidos
+
+- **Destinatarios (`resolveEvolutionRecipient`)**: en `v2.3.7` (tracking `#1872`), `sendText` falla si se envía un `@lid` sin número resuelto; por ello Vocero nunca convierte dígitos `@lid` a teléfono, exige `phone` normalizado válido (`<phone>` / `<phone>@s.whatsapp.net`) para envíos nuevos, y rechaza contactos `@lid` puros (`lid_unresolvable`) o con identidades contradictorias (`ambiguous`).
+- **Identificadores externos y citas**: todo mensaje Evolution persiste `evo:<organizationId>:<keyId>` en `message.wa_message_id`. Citas (`replyToMessageId`) y reacciones extraen únicamente `<keyId>` con `extractEvolutionRawKeyId(organizationId, waMessageId)` y bloquean referencias cruzadas (`evo:<otraOrg>`) o incompatibles (`wamid.`).
+- **Operaciones mutantes no creadoras de mensaje (`sendReaction`, `sendPresence`, `markMessageAsRead`)**: mutan estado sobre un `waMessageId` existente, no crean filas en `whatsapp_outbound_attempts`, no se reintentan automáticamente ante error y `reaccionar` solo escribe `message_reaction` si la plataforma confirma éxito.
+
+---
+
+## 7. Persistencia durable de intentos, idempotencia y seguridad multimedia (Fase 4.1)
+
+### 7.1 Tabla `whatsapp_outbound_attempts` (migración `0033_round_hiroim.sql`)
+- Bitácora write-ahead con clave `woa_...` e identidad histórica inmutable (`evolution_generation_id`, `evolution_instance_id`) conservada incluso si `evolution_credential_id` pasa a `NULL` al desconectar una instancia.
+- Restricciones PostgreSQL (`CHECK`): coherencia estricta de `resolved_at` (nulo en `pending_send`, `sending`, `accepted`, `uncertain`; no nulo en `persisted`, `failed_definitive`, `reconciled_by_webhook`), `wa_message_id` obligatorio en `accepted`/`persisted`/`reconciled_by_webhook` y `evolution_generation_id` obligatorio cuando `provider_kind = 'evolution'`.
+- Índices únicos parciales: `(organization_id, conversation_id, client_idempotency_key)` y `(organization_id, wa_message_id)`.
+- Despliegue obligatorio: aplicar la migración `0033` en PowerShell/migrador **antes** de iniciar la aplicación actualizada.
+
+### 7.2 Máquina de estados del intento saliente
+- `pending_send` → `sending` | `failed_definitive` | `uncertain`
+- `sending` → `accepted` | `persisted` | `failed_definitive` | `uncertain` | `reconciled_by_webhook`
+- `accepted` → `persisted` | `reconciled_by_webhook`
+- `uncertain` → `persisted` | `reconciled_by_webhook` | `failed_definitive` (jamás regresa a `pending_send` ni `sending`)
+- `persisted`, `failed_definitive`, `reconciled_by_webhook`: terminales (sin regreso).
+- Cualquier `pending_send` o `sending` abandonado tras un reinicio de proceso (`updated_at < processBootAt`) o TTL (`120 s`) se promueve conservadoramente a `uncertain` sin reenvío automático.
+
+### 7.3 Idempotencia de solicitudes y límites remotos
+- Soporta cabecera `Idempotency-Key` (`[A-Za-z0-9_.:-]{1,128}`) en Bandeja (`/api/conversations/[id]/messages`, `/media`, `/forward`, `/forward-image`), API v1 (`/api/v1/conversations/[id]/messages`) y API del cerebro (`POST /api/bot/messages`, además de campo opcional `idempotencyKey` por acción saliente, sin usar `dispatchId` como clave única).
+- Las claves se aíslan por `(organization_id, conversation_id, authorizedContext:key)` y validan `payloadHash` SHA-256 canónico (destinatario, operación, origen, texto, cita, digest del archivo y parámetros). Misma clave + payload distinto → `409 idempotency_conflict`.
+- Sin `Idempotency-Key`, dos mensajes idénticos consecutivos tras éxito se permiten como mensajes legítimos distintos, pero se bloquea conservadoramente cualquier reintento idéntico mientras exista un intento `pending_send`, `sending`, `accepted` o `uncertain`.
+- **Límite remoto asumido**: Evolution API `v2.3.7` no expone una clave idempotente de cliente garantizada por request. Por ello `Idempotency-Key` evita reenvíos duplicados dentro de Vocero, pero si Evolution aceptó el mensaje y PostgreSQL estuviera completamente inaccesible antes de completar la escritura `accepted`, `key.id` podría perderse (el intento previo sigue en `sending`/`uncertain` para impedir reenvío automático).
+
+### 7.4 Resultados inciertos, recuperación local y respuesta HTTP
+- **Clasificación conservadora en `postMutableEvolutionSend` / `parseSendResultOrThrowUncertain`**: se promueven a `EvolutionUncertainOutcomeError` `timeout`, `network_error`, `invalid_json`, `invalid_response`, `response_too_large`, `HTTP 500/502/503/504` (todo `5xx`), `HTTP 429` ambiguo sin contrato verificable previo a ejecución, `HTTP 200` con `error: true` ambiguo o ausencia de `key.id`.
+- **Respuesta estructurada**: HTTP `409` con `{ error: { code: "uncertain_outcome", message: "Envío sin confirmación. Verifica en WhatsApp antes de reenviar", uncertain: true, retryable: false, attemptId, messageId? } }`. En `MessageDto` se preparan `deliveryUncertainty`, `attemptId` y `deliveryHint` (sin modificar componentes gráficos hasta Fase 5).
+- **Recuperación sin reenvío**: tras recibir `key.id`, `markAttemptAccepted` guarda primero `accepted` + `wa_message_id` en una transacción corta independiente antes de materializar `message`. Si la segunda transacción falla, una repetición con `Idempotency-Key` o `recoverAcceptedEvolutionAttempt` completa la persistencia local sin volver a invocar Evolution HTTP.
+
+### 7.5 Correlación `fromMe`, protección de pausas humanas y guarda de IA
+- `ingestManualEcho` consulta `whatsapp_outbound_attempts` por `(organizationId, evolutionGenerationId, waMessageId)` exacto (sin heurísticas por texto, destinatario ni tiempo). Si coincide con un intento `ai`, persiste directo como `origin: "ai"` sin activar `manual_reply`.
+- `pausarIaPorRespuestaManual` exige `aiEnabled = true AND handoffAt IS NULL` y fija `handoffAt` igual a `message.createdAt`. `persistOutbound` elimina la ventana de 60 s y **jamás** reactiva `aiEnabled: true` salvo prueba causal exacta (`handoffReason === "manual_reply"`, `handoffAt === existing.createdAt`, sin intervención humana en `updateConversation` ni otro mensaje humano posterior).
+- Guarda centralizada `assertEvolutionAiAllowed` / `inspectEvolutionAiGate`: aplicada en `prepareSend` (cubriendo `sendText`, `sendMediaMessage`, `sendStructured`), `POST /api/bot/messages`, `POST /api/bot/typing`, `despacharAlCerebro` y `red-de-seguridad`. Con `EVOLUTION_AI_ENABLED=off` (default) ninguna llamada directa con `BOT_API_KEY` envía respuestas automáticas ni cae a Meta.
+
+### 7.6 Multimedia segura, identidad histórica y almacenamiento local
+- **Identidad histórica (`media_asset.payload.evolutionAuth`)**: inyectada exclusivamente en servidor desde `creds` verificado (`credentialId`, `generationId`, `instanceId`, `instanceName`). `ensureAssetAvailable` verifica organización, mensaje propietario distinto de `view_once`, generación vigente exacta y rechaza conservadoramente adjuntos heredados sin `evolutionAuth` o de instancias eliminadas/reemplazadas (sin rellenar retroactivamente).
+- **Streaming acotado (`evolutionRequest`)**: reemplaza `res.text()` sin límite por lectura en streaming con `Content-Length`, contador efectivo de bytes, cancelación inmediata (`413 response_too_large`), límite de `1 MiB` para JSON ordinario y tope proporcional para Base64, bajo `AbortSignal` unificado durante toda la lectura.
+- **Validación binaria (`media-magic.ts`) y cabeceras**: verifica firmas reales para JPEG, PNG, WebP, GIF, PDF, MP4/3GPP, Ogg, WebM, AMR, MP3 y AAC; bloquea contenido HTML/SVG/PE/ELF/shebang disfrazado; conserva límites de Meta sin declarar inspección completa sobre contenedores genéricos. `/api/bot/media/[mediaId]` emite `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox` y `Cache-Control: no-store`.
+- **Almacenamiento local (`src/lib/storage/medios.ts`)**: valida segmentos (rechazando `.`, `..`, separadores y `\0`), `lstat` anti-symlink y contención con `realpath(MEDIA_DIR)`. Debido a que `realpath`+`lstat` no elimina por sí solo todas las carreras TOCTOU de sistema de archivos, `MEDIA_DIR` debe mantenerse privado y no escribible por actores no confiables.
+
+### 7.7 Política de retención y limpieza de `whatsapp_outbound_attempts`
+- Purgar únicamente estados terminales resueltos (`persisted`, `failed_definitive`, `reconciled_by_webhook`) después de un periodo de retención operativo (p. ej. `>= 30 días`).
+- **Nunca** purgar automáticamente registros `uncertain`, `accepted`, `pending_send` o `sending`, ya que protegen contra duplicación ante reintentos tardíos o reconciliación manual.
+- **Pruebas reales requeridas antes de producción**: ejecutar una batería controlada con números en allowlist y demora anti-ban contra `evoapicloud/evolution-api:v2.3.7` para verificar respuesta de `sendSticker`, `sendContact`, `sendReaction`, formato `quoted`, `getBase64FromMediaMessage` (con adjuntos reales), tiempos de llegada de `fromMe` y casos `@lid`.
+- **Pendientes confirmados de Fase 3.1**: se mantienen activos el rechazo conservador de eventos heredados sin `_voceroAuth`, deduplicación entre generaciones, unificación progresiva `@lid` (`remoteJidAlt` > `senderPn` > `participantAlt`) y preservación de `name_source = 'manual'`; `connection.update` conserva watermark en memoria + `creds.createdAt` (no se añade columna `connection_event_at` en la migración `0033` para mantener el alcance mínimo autorizado).

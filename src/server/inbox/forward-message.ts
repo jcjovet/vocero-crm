@@ -19,6 +19,8 @@ export async function forwardMessage(input: {
   conversationId: string;
   sourceMessageId: string;
   caption?: string;
+  idempotencyKey?: string | null;
+  idempotencyContext?: string;
 }): Promise<{ messageId: string }> {
   const rows = await getDb()
     .select({
@@ -70,6 +72,12 @@ export async function forwardMessage(input: {
       organizationId: input.organizationId,
       conversationId: input.conversationId,
       text: message.text!,
+      ...(input.idempotencyKey
+        ? {
+            idempotencyKey: input.idempotencyKey,
+            idempotencyContext: input.idempotencyContext ?? "forward",
+          }
+        : {}),
     });
   }
 
@@ -87,5 +95,11 @@ export async function forwardMessage(input: {
       : undefined,
     // Una nota de voz (Ogg/Opus) sigue siendo nota de voz.
     voz: asset!.kind === "audio" && /^audio\/(ogg|opus)/.test(asset!.mimeType),
+    ...(input.idempotencyKey
+      ? {
+          idempotencyKey: input.idempotencyKey,
+          idempotencyContext: input.idempotencyContext ?? "forward",
+        }
+      : {}),
   });
 }

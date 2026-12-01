@@ -1,16 +1,53 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, gte, inArray, ne } from "drizzle-orm";
 import { getDb, schema } from "@/lib/db";
 import { newId } from "@/lib/db/ids";
+import { scoped } from "@/lib/db/tenant";
 import { graphRequest, MetaApiError, normalizeRecipient } from "@/lib/meta/client";
-import { destinatarioMeta, type Destinatario } from "@/lib/meta/destinatario";
+import { type Destinatario, destinatarioMeta } from "@/lib/meta/destinatario";
 import { publish } from "@/server/events/bus";
-import { getEvolutionConnectionSummary } from "@/server/evolution/credentials";
-import { evolutionEnabled } from "@/server/evolution/flag";
 import {
-  getCredentialsByOrg,
+  assertEvolutionAiAllowed,
+  EvolutionAiDisabledError,
+} from "@/server/evolution/ai-guard";
+import { EvolutionApiError } from "@/server/evolution/client";
+import { extractEvolutionRawKeyId, resolveEvolutionRecipient } from "@/server/evolution/jid";
+import { EvolutionUncertainOutcomeError } from "@/server/evolution/messages";
+import {
   markReconnectRequired,
   type Credentials,
 } from "@/server/whatsapp/credentials";
+import {
+  assertSafeMediaBinary,
+  MediaBinaryValidationError,
+} from "@/server/whatsapp/media-magic";
+import {
+  buildOutboundPayloadHash,
+  findAcceptedAttemptById,
+  hashBufferSha256,
+  markAttemptAccepted,
+  markAttemptFailedDefinitive,
+  markAttemptPersistedInTx,
+  markAttemptUncertain,
+  prepareAndClaimEvolutionAttempt,
+  scopeClientIdempotencyKey,
+  type OutboundAttemptRow,
+} from "@/server/inbox/outbound-attempts";
+import { ENVIO_INCIERTO_AVISO, SendError } from "@/server/inbox/send-error";
+export {
+  ENVIO_INCIERTO_AVISO,
+  SendError,
+  type SendErrorCode,
+} from "@/server/inbox/send-error";
+import {
+  createWhatsAppTransport,
+  resolveWhatsAppConnection,
+  WhatsAppProviderError,
+  type ResolvedWhatsAppConnection,
+  type WhatsAppProviderKind,
+  type WhatsAppQuotedTarget,
+  type WhatsAppRecipientContact,
+  type WhatsAppTransport,
+} from "@/server/whatsapp/provider";
 import { isWindowOpen, replyWindow } from "@/server/inbox/window";
 import { plainSocialText } from "@/lib/social-text";
 import { IG_PREFIX } from "@/server/inbox/identity";
@@ -41,6 +78,7 @@ import {
 } from "@/server/inbox/outbound-cap";
 import {
   capabilitiesFor,
+  capabilitiesForConnection,
   outboundLimitMessage,
   textFits,
   textLimitMessage,
@@ -53,50 +91,24 @@ import { serializeMessage } from "@/server/inbox/ingest";
 import { conCita, type CitaEncontrada } from "@/server/inbox/quotes";
 import {
   saveMediaFile,
-  uploadGraphMedia,
   validateOutgoing,
+  validateOutgoingSticker,
 } from "@/server/whatsapp/media";
 
-/** Error tipado del envío; `code` mapea a HTTP en la capa de API. */
-export class SendError extends Error {
-  code:
-    | "sandbox_violation"
-    | "not_connected"
-    | "reconnect_required"
-    | "window_closed"
-    /** 022: el canal no admite más mensajes hasta que el cliente escriba. */
-    | "message_limit"
-    /** 022: el texto no cabe en el canal de esa conversación. */
-    | "text_too_long"
-    | "meta_error"
-    | "meta_unavailable"
-    | "upload_failed"
-    /** 039: el mensaje a citar no es de aquí, no salió a la plataforma, o el canal no cita. */
-    | "reply_unavailable";
-  /** 008: presente cuando el fallo ocurrió TRAS persistir el mensaje (failed). */
-  messageId?: string;
-  /** 068: código numérico de Meta (`errors[0].code`) cuando el rechazo vino de Graph. */
-  metaCode?: number | null;
-
-  constructor(
-    code: SendError["code"],
-    message: string,
-    opts?: { metaCode?: number | null }
-  ) {
-    super(message);
-    this.name = "SendError";
-    this.code = code;
-    this.metaCode = opts?.metaCode ?? null;
-  }
-}
+/** Error tipado del envío; `code` mapea a HTTP en la capa de API (reexportado de send-error.ts). */
 
 type SendResult = { messageId: string };
 
 type SendTarget = {
   conversation: typeof schema.conversation.$inferSelect;
-  /** null cuando el destino no es WhatsApp (014). */
+  contact: WhatsAppRecipientContact;
+  whatsapp?: {
+    connection: ResolvedWhatsAppConnection;
+    transport: WhatsAppTransport;
+  };
+  /** null cuando el destino no es WhatsApp Meta (014 / Evolution). */
   credentials: Credentials | null;
-  /** El destinatario en la forma que Meta espera: `to` o `recipient`. */
+  /** El destinatario en la forma que Meta espera o equivalente textual en otros canales. */
   destinatario: Destinatario;
   /** El identificador a secas, para lo que no arma un payload de Graph. */
   recipient: string;
@@ -112,6 +124,47 @@ type SendTarget = {
    */
   humanAgentTag?: boolean;
 };
+
+function mapProviderOrTransportError(err: unknown, attemptId?: string): SendError {
+  if (err instanceof SendError) return err;
+  if (err instanceof WhatsAppProviderError) {
+    switch (err.code) {
+      case "reconnect_required":
+        return new SendError("reconnect_required", err.message);
+      case "unavailable":
+        return new SendError("meta_unavailable", err.message);
+      case "provider_conflict":
+      case "provider_disabled":
+      case "not_connected":
+        return new SendError("not_connected", err.message);
+      case "unsupported_capability":
+        return new SendError("reply_unavailable", err.message);
+      case "invalid_recipient":
+        return new SendError("meta_error", err.message);
+    }
+  }
+  if (err instanceof EvolutionUncertainOutcomeError) {
+    return new SendError("uncertain_outcome", ENVIO_INCIERTO_AVISO, {
+      uncertain: true,
+      retryable: false,
+      attemptId,
+    });
+  }
+  if (err instanceof EvolutionApiError) {
+    if (
+      err.status === 0 ||
+      err.status >= 500 ||
+      err.status === 429 ||
+      err.code === "timeout" ||
+      err.code === "network_error" ||
+      err.code === "rate_limited"
+    ) {
+      return new SendError("meta_unavailable", err.message, { attemptId });
+    }
+    return new SendError("meta_error", err.message, { attemptId, retryable: false });
+  }
+  throw err;
+}
 
 /**
  * 024 — La puerta de la ventana para los canales con extensión humana
@@ -206,6 +259,7 @@ async function prepareSend(
     return {
       humanAgentTag,
       conversation: row.conversation,
+      contact: row.contact,
       credentials: null,
       // Instagram no pasa por la Graph API de WhatsApp; el campo existe para
       // cumplir el tipo y su camino de envío no lo mira.
@@ -244,6 +298,7 @@ async function prepareSend(
     return {
       humanAgentTag,
       conversation: row.conversation,
+      contact: row.contact,
       credentials: null,
       // Messenger tampoco pasa por la Graph API de WhatsApp.
       destinatario: { to: fbRecipient },
@@ -295,6 +350,7 @@ async function prepareSend(
       : row.contact.waIdentity;
     return {
       conversation: row.conversation,
+      contact: row.contact,
       credentials: null,
       // TikTok tampoco pasa por la Graph API de WhatsApp.
       destinatario: { to: ttRecipient },
@@ -303,20 +359,17 @@ async function prepareSend(
     };
   }
 
-  // 076 (Fase 3): mientras el transporte saliente de Evolution API esté pendiente
-  // de Fase 4, impedir explícitamente que una organización Evolution intente
-  // enviar por el transporte Meta Cloud API o falle con errores confusos de Meta.
-  if (evolutionEnabled() && (await getEvolutionConnectionSummary(organizationId))) {
-    throw new SendError(
-      "not_connected",
-      "Esta organización utiliza Evolution API; el transporte de salida se habilitará en Fase 4"
-    );
+  // 076 (Fase 4): resolución única y fail-closed de la conexión WhatsApp
+  // (Meta vs Evolution) exclusivamente desde credenciales persistidas en BD.
+  let connection: ResolvedWhatsAppConnection;
+  try {
+    connection = await resolveWhatsAppConnection(organizationId);
+  } catch (err) {
+    throw mapProviderOrTransportError(err);
   }
+  const transport = createWhatsAppTransport(connection);
+  const caps = capabilitiesForConnection(row.conversation.channel, connection.kind);
 
-  // El nucleo no decide la politica: la consulta. WhatsApp exige plantilla
-  // fuera de ventana; Instagram etiqueta y sigue; otro canal podria no tener
-  // ventana en absoluto.
-  const caps = capabilitiesFor(row.conversation.channel);
   if (
     caps.windowMs !== null &&
     caps.outsideWindow === "template" &&
@@ -328,25 +381,33 @@ async function prepareSend(
     );
   }
 
-  const credentials = await getCredentialsByOrg(organizationId);
-  if (!credentials) {
-    throw new SendError("not_connected", "No hay número de WhatsApp conectado");
-  }
-  if (credentials.status === "reconnect_required") {
-    throw new SendError(
-      "reconnect_required",
-      "El token de WhatsApp expiró: reconecta el número en Configuración"
-    );
+  if (connection.kind === "evolution") {
+    if (aiGenerated) {
+      try {
+        await assertEvolutionAiAllowed(organizationId, { requireConnected: true });
+      } catch (err) {
+        if (err instanceof EvolutionAiDisabledError) {
+          throw new SendError("evolution_ai_disabled", err.message, {
+            retryable: false,
+          });
+        }
+        throw err;
+      }
+    }
+    const evoTarget = resolveEvolutionRecipient(row.contact);
+    if (!evoTarget.ok) {
+      throw new SendError("meta_error", evoTarget.message);
+    }
+    return {
+      conversation: row.conversation,
+      contact: row.contact,
+      whatsapp: { connection, transport },
+      credentials: null,
+      destinatario: { to: evoTarget.number },
+      recipient: evoTarget.number,
+    };
   }
 
-  /**
-   * 003 — El destinatario, en el campo que Meta espera para cada forma.
-   *
-   * Un teléfono va en `to`; un BSUID va en `recipient` con
-   * `recipient_type: "individual"`. Se mandaba el BSUID en `to` y Meta
-   * respondía 131026, que en la bandeja se lee como si el número del cliente
-   * no existiera.
-   */
   const destinatario = destinatarioMeta(
     row.contact.phone ? normalizeRecipient(row.contact.phone) : null,
     row.contact.waUserId
@@ -363,7 +424,14 @@ async function prepareSend(
     );
   }
 
-  return { conversation: row.conversation, credentials, destinatario, recipient };
+  return {
+    conversation: row.conversation,
+    contact: row.contact,
+    whatsapp: { connection, transport },
+    credentials: connection.credentials,
+    destinatario,
+    recipient,
+  };
 }
 
 /**
@@ -377,7 +445,10 @@ async function resolverMensajeCitado(
   replyToMessageId: string | undefined
 ): Promise<CitaEncontrada | null> {
   if (!replyToMessageId) return null;
-  const caps = capabilitiesFor(target.conversation.channel);
+  const caps = capabilitiesForConnection(
+    target.conversation.channel,
+    target.whatsapp?.connection.kind ?? null
+  );
   if (!caps.quoteReplies) {
     throw new SendError(
       "reply_unavailable",
@@ -412,7 +483,30 @@ async function resolverMensajeCitado(
       "Ese mensaje no llegó a WhatsApp, así que no se puede citar"
     );
   }
+  if (target.whatsapp?.connection.kind === "evolution") {
+    const raw = extractEvolutionRawKeyId(
+      target.conversation.organizationId,
+      row.message.waMessageId
+    );
+    if (!raw.ok) {
+      throw new SendError(
+        "reply_unavailable",
+        raw.reason === "cross_tenant"
+          ? "No se pueden citar mensajes de otra organización"
+          : "Ese mensaje pertenece a otra conexión incompatible y no se puede citar en Evolution"
+      );
+    }
+  }
   return row;
+}
+
+function toQuotedTarget(cita: CitaEncontrada | null): WhatsAppQuotedTarget | null {
+  if (!cita?.message.waMessageId) return null;
+  return {
+    waMessageId: cita.message.waMessageId,
+    direction: cita.message.direction === "out" ? "out" : "in",
+    text: cita.message.text,
+  };
 }
 
 async function persistOutbound(input: {
@@ -436,25 +530,203 @@ async function persistOutbound(input: {
   media?: typeof schema.mediaAsset.$inferSelect | null;
   /** 039: el mensaje citado, ya validado por `resolverMensajeCitado`. */
   cita?: CitaEncontrada | null;
+  providerKind?: WhatsAppProviderKind;
+  attemptId?: string | null;
+  uncertainty?: { attemptId: string; hint: string } | null;
 }): Promise<string> {
   const db = getDb();
+  const baseValues = {
+    id: newId("message"),
+    organizationId: input.organizationId,
+    conversationId: input.conversationId,
+    waMessageId: input.waMessageId,
+    direction: "out" as const,
+    type: input.type,
+    text: input.text,
+    status: input.status,
+    error: input.error ?? null,
+    aiGenerated: input.aiGenerated ?? false,
+    origin: input.origin,
+    mediaAssetId: input.mediaAssetId ?? null,
+    replyToWaMessageId: input.cita?.message.waMessageId ?? null,
+  };
+
+  if (input.providerKind === "evolution" && input.waMessageId) {
+    const scWaId = input.waMessageId;
+    const result = await db.transaction(async (tx) => {
+      const inserted = await tx
+        .insert(schema.message)
+        .values(baseValues)
+        .onConflictDoNothing({ target: [schema.message.waMessageId] })
+        .returning();
+      if (inserted[0]) {
+        await tx
+          .update(schema.conversation)
+          .set({ lastMessageAt: new Date(), updatedAt: new Date() })
+          .where(eq(schema.conversation.id, input.conversationId));
+        if (input.attemptId) {
+          await markAttemptPersistedInTx(tx, input.attemptId, {
+            organizationId: input.organizationId,
+            messageId: inserted[0].id,
+            waMessageId: scWaId,
+          });
+        }
+        return { message: inserted[0], reconciled: false };
+      }
+
+      // Eco `fromMe` llegó antes que persistOutbound usando exactamente el
+      // mismo `waMessageId = evo:<orgId>:<keyId>`. Reconciliación determinista.
+      const existingRows = await tx
+        .select()
+        .from(schema.message)
+        .where(
+          and(
+            eq(schema.message.organizationId, input.organizationId),
+            eq(schema.message.waMessageId, scWaId)
+          )
+        )
+        .limit(1);
+      const existing = existingRows[0];
+      if (!existing) {
+        throw new Error(`No se pudo insertar ni reconciliar ${scWaId}`);
+      }
+      if (
+        existing.conversationId === input.conversationId &&
+        existing.direction === "out" &&
+        existing.origin === "manual"
+      ) {
+        const updatedRows = await tx
+          .update(schema.message)
+          .set({
+            origin: input.origin,
+            aiGenerated: input.aiGenerated ?? false,
+            mediaAssetId: existing.mediaAssetId ?? input.mediaAssetId ?? null,
+            replyToWaMessageId:
+              existing.replyToWaMessageId ?? input.cita?.message.waMessageId ?? null,
+            status: existing.status === "failed" ? input.status : existing.status,
+          })
+          .where(eq(schema.message.id, existing.id))
+          .returning();
+        const updatedMsg = updatedRows[0] ?? existing;
+
+        // 076 (4.1): Solo revertir `manual_reply` si existe prueba causal exacta
+        // de que ESTE mensaje reconciliado provocó la pausa temporal y no hubo
+        // intervención humana previa o concurrente ni otro mensaje humano.
+        if (input.aiGenerated) {
+          const convRows = await tx
+            .select({
+              id: schema.conversation.id,
+              aiEnabled: schema.conversation.aiEnabled,
+              handoffAt: schema.conversation.handoffAt,
+              handoffReason: schema.conversation.handoffReason,
+            })
+            .from(schema.conversation)
+            .where(
+              scoped(
+                schema.conversation.organizationId,
+                input.organizationId,
+                eq(schema.conversation.id, input.conversationId)
+              )
+            )
+            .for("update")
+            .limit(1);
+          const conv = convRows[0];
+          const causedStrictlyByThisEcho =
+            Boolean(conv) &&
+            conv!.handoffReason === "manual_reply" &&
+            conv!.aiEnabled === false &&
+            conv!.handoffAt !== null &&
+            conv!.handoffAt.getTime() === existing.createdAt.getTime();
+
+          if (causedStrictlyByThisEcho) {
+            const otherManual = await tx
+              .select({ id: schema.message.id })
+              .from(schema.message)
+              .where(
+                and(
+                  eq(schema.message.organizationId, input.organizationId),
+                  eq(schema.message.conversationId, input.conversationId),
+                  eq(schema.message.direction, "out"),
+                  inArray(schema.message.origin, ["manual", "operator"]),
+                  ne(schema.message.id, existing.id),
+                  gte(schema.message.createdAt, existing.createdAt)
+                )
+              )
+              .limit(1);
+            if (!otherManual[0]) {
+              await tx
+                .update(schema.conversation)
+                .set({
+                  aiEnabled: true,
+                  handoffAt: null,
+                  handoffReason: null,
+                  updatedAt: new Date(),
+                })
+                .where(
+                  and(
+                    eq(schema.conversation.organizationId, input.organizationId),
+                    eq(schema.conversation.id, input.conversationId),
+                    eq(schema.conversation.handoffReason, "manual_reply"),
+                    eq(schema.conversation.handoffAt, existing.createdAt)
+                  )
+                );
+            }
+          }
+        }
+
+        await tx
+          .update(schema.conversation)
+          .set({ lastMessageAt: new Date(), updatedAt: new Date() })
+          .where(eq(schema.conversation.id, input.conversationId));
+
+        if (input.attemptId) {
+          await markAttemptPersistedInTx(tx, input.attemptId, {
+            organizationId: input.organizationId,
+            messageId: updatedMsg.id,
+            waMessageId: scWaId,
+          });
+        }
+
+        return { message: updatedMsg, reconciled: true };
+      }
+
+      if (input.attemptId) {
+        await markAttemptPersistedInTx(tx, input.attemptId, {
+          organizationId: input.organizationId,
+          messageId: existing.id,
+          waMessageId: scWaId,
+        });
+      }
+
+      return { message: existing, reconciled: true };
+    });
+
+    if (result.reconciled) {
+      publish(input.organizationId, {
+        type: "conversation.updated",
+        data: { conversation: { id: input.conversationId } },
+      });
+    } else {
+      publish(input.organizationId, {
+        type: "message.new",
+        data: {
+          conversationId: input.conversationId,
+          message: serializeMessage(
+            result.message,
+            input.media ?? null,
+            input.cita ?? null,
+            [],
+            input.uncertainty ?? null
+          ),
+        },
+      });
+    }
+    return result.message.id;
+  }
+
   const inserted = await db
     .insert(schema.message)
-    .values({
-      id: newId("message"),
-      organizationId: input.organizationId,
-      conversationId: input.conversationId,
-      waMessageId: input.waMessageId,
-      direction: "out",
-      type: input.type,
-      text: input.text,
-      status: input.status,
-      error: input.error ?? null,
-      aiGenerated: input.aiGenerated ?? false,
-      origin: input.origin,
-      mediaAssetId: input.mediaAssetId ?? null,
-      replyToWaMessageId: input.cita?.message.waMessageId ?? null,
-    })
+    .values(baseValues)
     .returning();
   const message = inserted[0]!;
 
@@ -467,14 +739,305 @@ async function persistOutbound(input: {
     type: "message.new",
     data: {
       conversationId: input.conversationId,
-      message: serializeMessage(message, input.media ?? null, input.cita ?? null),
+      message: serializeMessage(
+        message,
+        input.media ?? null,
+        input.cita ?? null,
+        [],
+        input.uncertainty ?? null
+      ),
     },
   });
 
   return message.id;
 }
 
-/** Envía un mensaje de texto libre por WhatsApp. */
+async function completeAcceptedAttemptLocal(input: {
+  attempt: OutboundAttemptRow;
+  organizationId: string;
+  conversationId: string;
+  type: string;
+  text: string | null;
+  aiGenerated?: boolean;
+  origin: "ai" | "operator";
+  cita?: CitaEncontrada | null;
+}): Promise<SendResult> {
+  let media: typeof schema.mediaAsset.$inferSelect | null = null;
+  if (input.attempt.mediaAssetId) {
+    const [assetRow] = await getDb()
+      .select()
+      .from(schema.mediaAsset)
+      .where(
+        scoped(
+          schema.mediaAsset.organizationId,
+          input.organizationId,
+          eq(schema.mediaAsset.id, input.attempt.mediaAssetId)
+        )
+      )
+      .limit(1);
+    media = assetRow ?? null;
+  }
+
+  const messageId = await persistOutbound({
+    organizationId: input.organizationId,
+    conversationId: input.conversationId,
+    waMessageId: input.attempt.waMessageId!,
+    type: input.type,
+    text: input.text,
+    status: "pending",
+    aiGenerated: input.aiGenerated,
+    origin: input.origin,
+    mediaAssetId: input.attempt.mediaAssetId ?? null,
+    media,
+    cita: input.cita ?? null,
+    providerKind: "evolution",
+    attemptId: input.attempt.id,
+  });
+  return { messageId };
+}
+
+/**
+ * 076 (4.1) — Recuperación local sin reenvío HTTP de un intento ya confirmado
+ * por Evolution (`status = "accepted"` con `wa_message_id` guardado).
+ */
+export async function recoverAcceptedEvolutionAttempt(
+  organizationId: string,
+  attemptId: string,
+  fallback: { text?: string | null; aiGenerated?: boolean } = {}
+): Promise<SendResult> {
+  const attempt = await findAcceptedAttemptById(organizationId, attemptId);
+  if (!attempt || attempt.status !== "accepted" || !attempt.waMessageId) {
+    throw new SendError(
+      "meta_error",
+      "No existe un intento aceptado pendiente de completar para ese identificador"
+    );
+  }
+  return completeAcceptedAttemptLocal({
+    attempt,
+    organizationId,
+    conversationId: attempt.conversationId,
+    type: attempt.operationKind,
+    text: fallback.text ?? null,
+    aiGenerated: fallback.aiGenerated ?? attempt.origin === "ai",
+    origin: attempt.origin === "ai" ? "ai" : "operator",
+  });
+}
+
+async function executeEvolutionOutboundAttempt(input: {
+  organizationId: string;
+  conversationId: string;
+  creds: { id: string; instanceId: string | null };
+  idempotencyKey?: string | null;
+  idempotencyContext?: string;
+  origin: "ai" | "operator";
+  operationKind: OutboundAttemptRow["operationKind"];
+  payloadHash: string;
+  dispatchId?: string | null;
+  type: string;
+  text: string | null;
+  aiGenerated?: boolean;
+  cita?: CitaEncontrada | null;
+  prepareMediaAsset?: (attemptId: string) => Promise<{
+    mediaAssetId: string;
+    media: typeof schema.mediaAsset.$inferSelect;
+    onMediaUploaded: (uploadedId: string) => Promise<void>;
+  }>;
+  performHttpSend: (ctx: {
+    onMediaUploaded?: (uploadedId: string) => Promise<void>;
+  }) => Promise<{ waMessageId: string }>;
+  persistDefinitiveFailureMessage?: boolean;
+}): Promise<SendResult> {
+  const scopedKey = scopeClientIdempotencyKey(
+    input.idempotencyKey,
+    input.idempotencyContext ?? "internal"
+  );
+
+  const decision = await prepareAndClaimEvolutionAttempt({
+    organizationId: input.organizationId,
+    conversationId: input.conversationId,
+    evolutionCredentialId: input.creds.id,
+    evolutionGenerationId: input.creds.id,
+    evolutionInstanceId: input.creds.instanceId ?? null,
+    clientIdempotencyKey: scopedKey,
+    origin: input.origin,
+    operationKind: input.operationKind,
+    payloadHash: input.payloadHash,
+    dispatchId: input.dispatchId ?? null,
+  });
+
+  if (decision.kind === "replay_persisted") {
+    return { messageId: decision.messageId };
+  }
+
+  if (decision.kind === "complete_accepted") {
+    return completeAcceptedAttemptLocal({
+      attempt: decision.attempt,
+      organizationId: input.organizationId,
+      conversationId: input.conversationId,
+      type: input.type,
+      text: input.text,
+      aiGenerated: input.aiGenerated,
+      origin: input.origin,
+      cita: input.cita,
+    });
+  }
+
+  const attemptId = decision.attempt.id;
+  let mediaAssetId: string | null = null;
+  let media: typeof schema.mediaAsset.$inferSelect | null = null;
+  let onMediaUploaded: ((uploadedId: string) => Promise<void>) | undefined;
+
+  if (input.prepareMediaAsset) {
+    const prepared = await input.prepareMediaAsset(attemptId);
+    mediaAssetId = prepared.mediaAssetId;
+    media = prepared.media;
+    onMediaUploaded = prepared.onMediaUploaded;
+  }
+
+  let waMessageId: string;
+  try {
+    const sent = await input.performHttpSend({ onMediaUploaded });
+    waMessageId = sent.waMessageId;
+  } catch (err) {
+    const sendErr = mapProviderOrTransportError(err, attemptId);
+    const httpStatus =
+      err instanceof EvolutionApiError || err instanceof EvolutionUncertainOutcomeError
+        ? err.status
+        : null;
+    const rawCode =
+      err instanceof EvolutionUncertainOutcomeError || err instanceof EvolutionApiError
+        ? err.code
+        : sendErr.code;
+
+    if (sendErr.uncertain) {
+      let failedMessageId: string | undefined;
+      try {
+        failedMessageId = await persistOutbound({
+          organizationId: input.organizationId,
+          conversationId: input.conversationId,
+          waMessageId: null,
+          type: input.type,
+          text: input.text,
+          status: "failed",
+          error: ENVIO_INCIERTO_AVISO,
+          aiGenerated: input.aiGenerated,
+          origin: input.origin,
+          mediaAssetId,
+          media,
+          cita: input.cita,
+          providerKind: "evolution",
+          uncertainty: { attemptId, hint: ENVIO_INCIERTO_AVISO },
+        });
+      } catch (persistErr) {
+        console.error(
+          `[envío] no se pudo guardar mensaje failed tras resultado incierto en ${attemptId}:`,
+          persistErr instanceof Error ? persistErr.message : "error"
+        );
+      }
+
+      await markAttemptUncertain(attemptId, {
+        organizationId: input.organizationId,
+        messageId: failedMessageId ?? null,
+        errorCode: rawCode,
+        errorMessage: ENVIO_INCIERTO_AVISO,
+        httpStatus,
+      }).catch(() => {});
+
+      sendErr.code = "uncertain_outcome";
+      sendErr.message = ENVIO_INCIERTO_AVISO;
+      sendErr.messageId = failedMessageId;
+      sendErr.attemptId = attemptId;
+      sendErr.uncertain = true;
+      sendErr.retryable = false;
+      throw sendErr;
+    }
+
+    let failedMessageId: string | undefined;
+    if (input.persistDefinitiveFailureMessage) {
+      try {
+        failedMessageId = await persistOutbound({
+          organizationId: input.organizationId,
+          conversationId: input.conversationId,
+          waMessageId: null,
+          type: input.type,
+          text: input.text,
+          status: "failed",
+          error: sendErr.message,
+          aiGenerated: input.aiGenerated,
+          origin: input.origin,
+          mediaAssetId,
+          media,
+          cita: input.cita,
+          providerKind: "evolution",
+        });
+      } catch {
+        // Mejor esfuerzo en fallo definitivo
+      }
+    }
+
+    await markAttemptFailedDefinitive(attemptId, {
+      organizationId: input.organizationId,
+      messageId: failedMessageId ?? null,
+      errorCode: sendErr.code,
+      errorMessage: sendErr.message,
+      httpStatus,
+    }).catch(() => {});
+
+    sendErr.messageId = failedMessageId;
+    sendErr.attemptId = attemptId;
+    sendErr.retryable = false;
+    throw sendErr;
+  }
+
+  // Transacción corta independiente: registrar primero waMessageId y estado `accepted`.
+  try {
+    await markAttemptAccepted(attemptId, {
+      organizationId: input.organizationId,
+      waMessageId,
+      httpStatus: 201,
+    });
+  } catch {
+    console.error(
+      `[envío] Evolution aceptó (${waMessageId}) para intento ${attemptId}, pero PostgreSQL no respondió al registrar aceptación`
+    );
+    throw new SendError(
+      "uncertain_outcome",
+      "WhatsApp aceptó el envío, pero PostgreSQL no respondió al registrar la confirmación (no se reenvió para evitar duplicados)",
+      { attemptId, uncertain: true, retryable: false }
+    );
+  }
+
+  // Transacción de materialización de mensaje e intento -> `persisted`.
+  try {
+    const messageId = await persistOutbound({
+      organizationId: input.organizationId,
+      conversationId: input.conversationId,
+      waMessageId,
+      type: input.type,
+      text: input.text,
+      status: "pending",
+      aiGenerated: input.aiGenerated,
+      origin: input.origin,
+      mediaAssetId,
+      media,
+      cita: input.cita,
+      providerKind: "evolution",
+      attemptId,
+    });
+    return { messageId };
+  } catch {
+    console.error(
+      `[envío] Evolution aceptó (${waMessageId}) en intento ${attemptId} (accepted), pero falló el guardado local del mensaje`
+    );
+    throw new SendError(
+      "meta_error",
+      "WhatsApp aceptó el envío, pero ocurrió un error al guardarlo en la base de datos (no se reenvió para evitar duplicados)",
+      { attemptId, retryable: false }
+    );
+  }
+}
+
+/** Envía un mensaje de texto libre por WhatsApp (Meta o Evolution) u otro canal. */
 export async function sendText(input: {
   conversationId: string;
   organizationId: string;
@@ -482,37 +1045,77 @@ export async function sendText(input: {
   aiGenerated?: boolean;
   /** 039: id local del mensaje al que se responde citando. */
   replyToMessageId?: string;
+  idempotencyKey?: string | null;
+  idempotencyContext?: string;
+  dispatchId?: string | null;
 }): Promise<SendResult> {
   const target = await prepareSend(
     input.conversationId,
     input.organizationId,
     input.aiGenerated ?? false
   );
-  const { credentials } = target;
   const canal = target.conversation.channel;
+  const providerKind = target.whatsapp?.connection.kind ?? null;
+  const caps = capabilitiesForConnection(canal, providerKind);
 
   // 024: la IA escribe con formato de WhatsApp (y a veces Markdown). En un
   // canal que no lo dibuja se le quitan las marcas ANTES de medir, enviar y
   // guardar: lo que queda en el hilo es lo que el cliente leyó. Lo que escribe
   // una persona no se toca.
   const text =
-    input.aiGenerated && capabilitiesFor(canal).textFormat === "plain"
+    input.aiGenerated && caps.textFormat === "plain"
       ? plainSocialText(input.text)
       : input.text;
 
   // 022: el límite de longitud es del canal. WhatsApp y TikTok lo declaran en
   // caracteres y se comprueba aquí, antes de llamar a nadie; Instagram y
   // Messenger (en bytes) lo siguen comprobando en su propio camino.
-  if (capabilitiesFor(canal).maxTextChars !== null && !textFits(canal, text)) {
+  if (caps.maxTextChars !== null && !textFits(canal, text)) {
     throw new SendError("text_too_long", textLimitMessage(canal));
   }
 
   // `let`: si Meta rechaza la cita (068), el mensaje sale y se guarda sin ella.
   let cita = await resolverMensajeCitado(target, input.replyToMessageId);
 
-  const enviarPorWhatsapp = (conLaCita: boolean) =>
+  if (target.whatsapp?.connection.kind === "evolution") {
+    const evoCreds = target.whatsapp.connection.credentials;
+    const evolutionTransport = target.whatsapp.transport;
+    const origin = input.aiGenerated ? "ai" : "operator";
+    const payloadHash = buildOutboundPayloadHash({
+      organizationId: input.organizationId,
+      conversationId: input.conversationId,
+      recipient: target.recipient,
+      operationKind: "text",
+      origin,
+      text,
+      replyToWaMessageId: cita?.message.waMessageId ?? null,
+    });
+    return executeEvolutionOutboundAttempt({
+      organizationId: input.organizationId,
+      conversationId: input.conversationId,
+      creds: { id: evoCreds.id, instanceId: evoCreds.instanceId },
+      idempotencyKey: input.idempotencyKey,
+      idempotencyContext: input.idempotencyContext,
+      origin,
+      operationKind: "text",
+      payloadHash,
+      dispatchId: input.dispatchId,
+      type: "text",
+      text,
+      aiGenerated: input.aiGenerated,
+      cita,
+      performHttpSend: () =>
+        evolutionTransport.sendText({
+          contact: target.contact,
+          text,
+          quoted: toQuotedTarget(cita),
+        }),
+    });
+  }
+
+  const enviarPorMeta = (conLaCita: boolean) =>
     callGraphSend(
-      credentials!,
+      target.credentials!,
       conCita(
         {
           messaging_product: "whatsapp",
@@ -527,30 +1130,31 @@ export async function sendText(input: {
   /**
    * 068 — Meta a veces rechaza con 131009 («Parameter value is not valid») una
    * respuesta que cita, y el cliente se quedaba sin respuesta. Si lo rechazado
-   * llevaba cita, se reintenta UNA vez como texto simple. Lo que queda en el
-   * hilo es lo que el cliente recibió: sin la cita. En el log solo va la forma
-   * del mensaje, nunca su texto.
+   * llevaba cita, se reintenta UNA vez como texto simple. Solo aplica a Meta.
    */
-  const enviarPorWhatsappConRespaldo = async (): Promise<string> => {
+  const enviarPorMetaConRespaldo = async (): Promise<string> => {
     try {
-      return await enviarPorWhatsapp(true);
+      return await enviarPorMeta(true);
     } catch (err) {
       if (!cita || !esRechazoDeParametro(err)) throw err;
       console.warn(
         `[envío] Meta rechazó con 131009 un texto que citaba en ${input.conversationId} (cuerpo=${text.length} car.); se reintenta como texto simple`
       );
       cita = null;
-      return enviarPorWhatsapp(false);
+      return enviarPorMeta(false);
     }
   };
 
-  const waMessageId = target.instagram
-    ? await callInstagramSend(target, text)
-    : target.messenger
-      ? await callMessengerSend(target, text)
-      : target.tiktok
-        ? await callTiktokSend(target, text)
-        : await enviarPorWhatsappConRespaldo();
+  let waMessageId: string;
+  if (target.instagram) {
+    waMessageId = await callInstagramSend(target, text);
+  } else if (target.messenger) {
+    waMessageId = await callMessengerSend(target, text);
+  } else if (target.tiktok) {
+    waMessageId = await callTiktokSend(target, text);
+  } else {
+    waMessageId = await enviarPorMetaConRespaldo();
+  }
 
   const messageId = await persistOutbound({
     organizationId: input.organizationId,
@@ -558,25 +1162,20 @@ export async function sendText(input: {
     waMessageId,
     type: "text",
     text,
-    // Un canal sin acuses de entrega confirma al aceptar; uno con acuses
-    // avanza despues por webhook. Sin esta distincion el mensaje se queda
-    // con el reloj puesto para siempre.
-    status: capabilitiesFor(target.conversation.channel).deliveryReceipts
-      ? "pending"
-      : "sent",
+    status: caps.deliveryReceipts ? "pending" : "sent",
     aiGenerated: input.aiGenerated,
     origin: input.aiGenerated ? "ai" : "operator",
     cita,
+    providerKind: providerKind ?? undefined,
   });
-
   return { messageId };
 }
 
 /**
- * 008 — Envía un adjunto de archivo (imagen/video/audio/documento).
+ * 008 — Envía un adjunto de archivo (imagen/video/audio/documento/sticker).
  * El archivo queda ANTES en el volumen local (fuente durable de la preview);
- * si Graph falla tras eso, el mensaje se persiste `failed` (visible en el
- * hilo, nunca se pierde en silencio) y el SendError lleva `messageId`.
+ * si falla tras eso, el mensaje se persiste `failed` (visible en el hilo,
+ * nunca se pierde en silencio) y el SendError lleva `messageId`.
  */
 export async function sendMediaMessage(input: {
   conversationId: string;
@@ -587,75 +1186,195 @@ export async function sendMediaMessage(input: {
   replyToMessageId?: string;
   /** 044: grabado en el compositor; sale como nota de voz si es Ogg/Opus. */
   voz?: boolean;
+  /** 076: envío explícito como sticker WebP. */
+  sticker?: boolean;
+  aiGenerated?: boolean;
+  idempotencyKey?: string | null;
+  idempotencyContext?: string;
 }): Promise<SendResult> {
   // 044: un WebM grabado se pasa a Ogg antes de validar (WhatsApp no acepta WebM).
-  const audio = input.file.mimeType.startsWith("audio/")
-    ? prepararAudioSaliente(input.file, input.voz === true)
-    : { file: input.file, voice: false };
+  const audio =
+    !input.sticker && input.file.mimeType.startsWith("audio/")
+      ? prepararAudioSaliente(input.file, input.voz === true)
+      : { file: input.file, voice: false };
   const file = audio.file;
   // Validación previa (FR-007): tipo y tamaño antes de tocar disco o red.
-  const kind = validateOutgoing(file.mimeType, file.data.byteLength);
+  let kind: "image" | "video" | "audio" | "document" | "sticker";
+  if (input.sticker) {
+    validateOutgoingSticker(file.mimeType, file.data.byteLength);
+    kind = "sticker";
+  } else {
+    kind = validateOutgoing(file.mimeType, file.data.byteLength);
+  }
 
-  const target = await prepareSend(input.conversationId, input.organizationId);
-  const { credentials } = target;
-  const sendCaps = capabilitiesFor(target.conversation.channel);
+  const target = await prepareSend(
+    input.conversationId,
+    input.organizationId,
+    input.aiGenerated ?? false
+  );
+  const whatsapp = target.whatsapp;
+  const providerKind = whatsapp?.connection.kind ?? null;
+  const sendCaps = capabilitiesForConnection(target.conversation.channel, providerKind);
   if (!sendCaps.outboundMedia) {
     throw new SendError(
       "meta_error",
       `Todavía no se pueden enviar adjuntos por ${sendCaps.label}; manda el texto`
     );
   }
-  const cita = await resolverMensajeCitado(target, input.replyToMessageId);
-
-  const db = getDb();
-  const assetId = newId("mediaAsset");
-  const storagePath = await saveMediaFile(
-    input.organizationId,
-    assetId,
-    file.data,
-    file.mimeType
-  );
-  const assetRows = await db
-    .insert(schema.mediaAsset)
-    .values({
-      id: assetId,
-      organizationId: input.organizationId,
-      kind,
-      mimeType: file.mimeType,
-      fileName: file.fileName ?? null,
-      fileSize: file.data.byteLength,
-      caption: input.caption ?? null,
-      storagePath,
-      fetchStatus: "available",
-    })
-    .returning();
-  const asset = assetRows[0]!;
+  if (!whatsapp) {
+    throw new SendError(
+      "meta_error",
+      "El canal actual no admite envío de adjuntos por WhatsAppTransport"
+    );
+  }
 
   try {
-    const waMediaId = await uploadGraphMedia(credentials!, file);
-    await db
-      .update(schema.mediaAsset)
-      .set({ waMediaId, updatedAt: new Date() })
-      .where(eq(schema.mediaAsset.id, assetId));
-
-    const mediaPayload: Record<string, unknown> = { id: waMediaId };
-    if (input.caption && kind !== "audio") mediaPayload.caption = input.caption;
-    if (kind === "audio" && audio.voice) mediaPayload.voice = true;
-    if (kind === "document" && file.fileName) {
-      mediaPayload.filename = file.fileName;
+    assertSafeMediaBinary(file.data, file.mimeType, {
+      requireMagic: providerKind === "evolution",
+    });
+  } catch (err) {
+    if (err instanceof MediaBinaryValidationError) {
+      throw new SendError("meta_error", err.message, { retryable: false });
     }
-    const waMessageId = await callGraphSend(
-      credentials!,
-      conCita(
-        {
-          messaging_product: "whatsapp",
-          ...target.destinatario,
-          type: kind,
-          [kind]: mediaPayload,
-        },
-        cita?.message.waMessageId
-      )
+    throw err;
+  }
+
+  const cita = await resolverMensajeCitado(target, input.replyToMessageId);
+  const quotedTarget = toQuotedTarget(cita);
+  const db = getDb();
+
+  const createLocalAsset = async (attemptId?: string) => {
+    const assetId = newId("mediaAsset");
+    const storagePath = await saveMediaFile(
+      input.organizationId,
+      assetId,
+      file.data,
+      file.mimeType
     );
+    const assetRows = await db
+      .insert(schema.mediaAsset)
+      .values({
+        id: assetId,
+        organizationId: input.organizationId,
+        kind,
+        mimeType: file.mimeType,
+        fileName: file.fileName ?? null,
+        fileSize: file.data.byteLength,
+        caption: input.caption ?? null,
+        storagePath,
+        fetchStatus: "available",
+      })
+      .returning();
+    const asset = assetRows[0]!;
+    if (attemptId) {
+      await db
+        .update(schema.whatsappOutboundAttempt)
+        .set({ mediaAssetId: assetId, updatedAt: new Date() })
+        .where(
+          scoped(
+            schema.whatsappOutboundAttempt.organizationId,
+            input.organizationId,
+            eq(schema.whatsappOutboundAttempt.id, attemptId)
+          )
+        );
+    }
+    const onMediaUploaded = async (uploadedId: string) => {
+      await db
+        .update(schema.mediaAsset)
+        .set({ waMediaId: uploadedId, updatedAt: new Date() })
+        .where(eq(schema.mediaAsset.id, assetId));
+    };
+    return { mediaAssetId: assetId, media: asset, onMediaUploaded };
+  };
+
+  if (whatsapp.connection.kind === "evolution") {
+    const evoCreds = whatsapp.connection.credentials;
+    const origin = input.aiGenerated ? "ai" : "operator";
+    const payloadHash = buildOutboundPayloadHash({
+      organizationId: input.organizationId,
+      conversationId: input.conversationId,
+      recipient: target.recipient,
+      operationKind: kind,
+      origin,
+      replyToWaMessageId: cita?.message.waMessageId ?? null,
+      mediaBytesDigest: hashBufferSha256(file.data),
+      mimeType: file.mimeType,
+      fileName: file.fileName ?? null,
+      caption: input.caption ?? null,
+      voice: audio.voice,
+      sticker: input.sticker,
+    });
+    return executeEvolutionOutboundAttempt({
+      organizationId: input.organizationId,
+      conversationId: input.conversationId,
+      creds: { id: evoCreds.id, instanceId: evoCreds.instanceId },
+      idempotencyKey: input.idempotencyKey,
+      idempotencyContext: input.idempotencyContext,
+      origin,
+      operationKind: kind,
+      payloadHash,
+      type: kind,
+      text: null,
+      aiGenerated: input.aiGenerated,
+      cita,
+      prepareMediaAsset: (attemptId) => createLocalAsset(attemptId),
+      persistDefinitiveFailureMessage: true,
+      performHttpSend: ({ onMediaUploaded }) =>
+        kind === "sticker"
+          ? whatsapp.transport.sendSticker({
+              contact: target.contact,
+              file,
+              quoted: quotedTarget,
+              onMediaUploaded,
+            })
+          : kind === "audio"
+            ? whatsapp.transport.sendAudio({
+                contact: target.contact,
+                file,
+                voice: audio.voice,
+                quoted: quotedTarget,
+                onMediaUploaded,
+              })
+            : whatsapp.transport.sendMedia({
+                contact: target.contact,
+                kind,
+                file,
+                caption: input.caption,
+                quoted: quotedTarget,
+                onMediaUploaded,
+              }),
+    });
+  }
+
+  const { mediaAssetId: assetId, media: asset, onMediaUploaded } =
+    await createLocalAsset();
+
+  try {
+    const sent =
+      kind === "sticker"
+        ? await whatsapp.transport.sendSticker({
+            contact: target.contact,
+            file,
+            quoted: quotedTarget,
+            onMediaUploaded,
+          })
+        : kind === "audio"
+          ? await whatsapp.transport.sendAudio({
+              contact: target.contact,
+              file,
+              voice: audio.voice,
+              quoted: quotedTarget,
+              onMediaUploaded,
+            })
+          : await whatsapp.transport.sendMedia({
+              contact: target.contact,
+              kind,
+              file,
+              caption: input.caption,
+              quoted: quotedTarget,
+              onMediaUploaded,
+            });
+    const waMessageId = sent.waMessageId;
 
     const messageId = await persistOutbound({
       organizationId: input.organizationId,
@@ -664,10 +1383,12 @@ export async function sendMediaMessage(input: {
       type: kind,
       text: null,
       status: "pending",
-      origin: "operator",
+      aiGenerated: input.aiGenerated,
+      origin: input.aiGenerated ? "ai" : "operator",
       mediaAssetId: assetId,
       media: asset,
       cita,
+      providerKind: "meta",
     });
     return { messageId };
   } catch (err) {
@@ -681,13 +1402,18 @@ export async function sendMediaMessage(input: {
         "reconnect_required",
         "El token de WhatsApp expiró: reconecta el número en Configuración"
       );
+    } else if (
+      err instanceof WhatsAppProviderError ||
+      err instanceof EvolutionUncertainOutcomeError ||
+      err instanceof EvolutionApiError
+    ) {
+      sendErr = mapProviderOrTransportError(err);
     } else {
       sendErr = new SendError(
         "upload_failed",
         "No se pudo subir el adjunto a WhatsApp"
       );
     }
-    // El contenido NO se pierde: mensaje failed con el asset ya en disco.
     sendErr.messageId = await persistOutbound({
       organizationId: input.organizationId,
       conversationId: input.conversationId,
@@ -696,10 +1422,12 @@ export async function sendMediaMessage(input: {
       text: null,
       status: "failed",
       error: sendErr.message,
-      origin: "operator",
+      aiGenerated: input.aiGenerated,
+      origin: input.aiGenerated ? "ai" : "operator",
       mediaAssetId: assetId,
       media: asset,
       cita,
+      providerKind: "meta",
     });
     throw sendErr;
   }
@@ -721,6 +1449,9 @@ export async function sendStructured(
     organizationId: string;
     /** 039: id local del mensaje al que se responde citando. */
     replyToMessageId?: string;
+    aiGenerated?: boolean;
+    idempotencyKey?: string | null;
+    idempotencyContext?: string;
   } & (
     | { kind: "location"; location: LocationInput }
     | { kind: "contacts"; contacts: ContactInput[] }
@@ -728,40 +1459,104 @@ export async function sendStructured(
 ): Promise<SendResult> {
   const target = await prepareSend(
     input.conversationId,
-    input.organizationId
+    input.organizationId,
+    input.aiGenerated ?? false
   );
   // Ubicaciones y contactos son mensajes de WhatsApp: en los demás canales no
-  // hay credenciales de WhatsApp que usar y Graph los rechazaría.
-  if (!target.credentials) {
+  // hay transporte de WhatsApp que usar.
+  if (!target.whatsapp) {
     throw new SendError(
       "meta_error",
       "Este canal no admite ubicaciones ni contactos; manda el texto"
     );
   }
+  const whatsapp = target.whatsapp;
   const cita = await resolverMensajeCitado(target, input.replyToMessageId);
+  const quotedTarget = toQuotedTarget(cita);
 
-  const payload =
-    input.kind === "location"
-      ? { type: "location", location: input.location }
-      : {
-          type: "contacts",
-          contacts: input.contacts.map((c) => ({
-            name: { formatted_name: c.name, first_name: c.name },
-            phones: [{ phone: c.phone, type: "CELL" }],
-          })),
+  if (whatsapp.connection.kind === "evolution") {
+    const evoCreds = whatsapp.connection.credentials;
+    const origin = input.aiGenerated ? "ai" : "operator";
+    const db = getDb();
+    const payloadHash = buildOutboundPayloadHash({
+      organizationId: input.organizationId,
+      conversationId: input.conversationId,
+      recipient: target.recipient,
+      operationKind: input.kind,
+      origin,
+      replyToWaMessageId: cita?.message.waMessageId ?? null,
+      location: input.kind === "location" ? input.location : null,
+      contacts: input.kind === "contacts" ? input.contacts : null,
+    });
+    return executeEvolutionOutboundAttempt({
+      organizationId: input.organizationId,
+      conversationId: input.conversationId,
+      creds: { id: evoCreds.id, instanceId: evoCreds.instanceId },
+      idempotencyKey: input.idempotencyKey,
+      idempotencyContext: input.idempotencyContext,
+      origin,
+      operationKind: input.kind,
+      payloadHash,
+      type: input.kind,
+      text: null,
+      aiGenerated: input.aiGenerated,
+      cita,
+      prepareMediaAsset: async (attemptId) => {
+        const assetRows = await db
+          .insert(schema.mediaAsset)
+          .values({
+            id: newId("mediaAsset"),
+            organizationId: input.organizationId,
+            kind: input.kind,
+            payload: input.kind === "location" ? input.location : input.contacts,
+            fetchStatus: "available",
+          })
+          .returning();
+        const asset = assetRows[0]!;
+        await db
+          .update(schema.whatsappOutboundAttempt)
+          .set({ mediaAssetId: asset.id, updatedAt: new Date() })
+          .where(
+            scoped(
+              schema.whatsappOutboundAttempt.organizationId,
+              input.organizationId,
+              eq(schema.whatsappOutboundAttempt.id, attemptId)
+            )
+          );
+        return {
+          mediaAssetId: asset.id,
+          media: asset,
+          onMediaUploaded: async () => {},
         };
-
-  const waMessageId = await callGraphSend(
-    target.credentials,
-    conCita(
-      {
-        messaging_product: "whatsapp",
-        ...target.destinatario,
-        ...payload,
       },
-      cita?.message.waMessageId
-    )
-  );
+      performHttpSend: () =>
+        input.kind === "location"
+          ? whatsapp.transport.sendLocation({
+              contact: target.contact,
+              location: input.location,
+              quoted: quotedTarget,
+            })
+          : whatsapp.transport.sendContacts({
+              contact: target.contact,
+              contacts: input.contacts,
+              quoted: quotedTarget,
+            }),
+    });
+  }
+
+  const sent =
+    input.kind === "location"
+      ? await whatsapp.transport.sendLocation({
+          contact: target.contact,
+          location: input.location,
+          quoted: quotedTarget,
+        })
+      : await whatsapp.transport.sendContacts({
+          contact: target.contact,
+          contacts: input.contacts,
+          quoted: quotedTarget,
+        });
+  const waMessageId = sent.waMessageId;
 
   const db = getDb();
   const assetRows = await db
@@ -783,10 +1578,12 @@ export async function sendStructured(
     type: input.kind,
     text: null,
     status: "pending",
-    origin: "operator",
+    aiGenerated: input.aiGenerated,
+    origin: input.aiGenerated ? "ai" : "operator",
     mediaAssetId: asset.id,
     media: asset,
     cita,
+    providerKind: "meta",
   });
   return { messageId };
 }

@@ -1663,3 +1663,116 @@ export const messageReaction = pgTable(
     index("message_reaction_conv_idx").on(t.organizationId, t.conversationId),
   ]
 );
+
+/**
+ * 076 (Fase 4.1) — Bitácora write-ahead de intentos salientes de WhatsApp.
+ *
+ * Registra el intento ANTES de invocar transporte externo para impedir
+ * duplicados ante reintentos, conservar `uncertain` de forma durable en
+ * PostgreSQL y preservar la correlación exacta `fromMe` e identidad histórica
+ * de generación aunque se elimine `evolution_credentials`.
+ */
+export const whatsappOutboundAttempt = pgTable(
+  "whatsapp_outbound_attempts",
+  {
+    id: text("id").primaryKey(),
+    organizationId: text("organization_id")
+      .notNull()
+      .references(() => organization.id, { onDelete: "cascade" }),
+    conversationId: text("conversation_id")
+      .notNull()
+      .references(() => conversation.id, { onDelete: "cascade" }),
+    providerKind: text("provider_kind", {
+      enum: ["meta", "evolution"],
+    }).notNull(),
+    /** FK viva; pasa a NULL si se desconecta/elimina la instancia. */
+    evolutionCredentialId: text("evolution_credential_id").references(
+      () => evolutionCredentials.id,
+      { onDelete: "set null" }
+    ),
+    /** Identidad histórica inmutable de la generación Evolution (copia de `evolutionCredentials.id`). */
+    evolutionGenerationId: text("evolution_generation_id"),
+    /** Snapshot inmutable del `instanceId` remoto cuando existe. */
+    evolutionInstanceId: text("evolution_instance_id"),
+    /** Clave de idempotencia aislada por organización, conversación y contexto autorizado. */
+    clientIdempotencyKey: text("client_idempotency_key"),
+    origin: text("origin", {
+      enum: ["ai", "operator", "manual", "template"],
+    }).notNull(),
+    operationKind: text("operation_kind", {
+      enum: [
+        "text",
+        "image",
+        "video",
+        "audio",
+        "document",
+        "sticker",
+        "location",
+        "contacts",
+      ],
+    }).notNull(),
+    /** Hash SHA-256 canónico del destinatario, operación, origen, texto, cita y adjunto. */
+    payloadHash: text("payload_hash").notNull(),
+    mediaAssetId: text("media_asset_id").references(() => mediaAsset.id, {
+      onDelete: "set null",
+    }),
+    messageId: text("message_id").references(() => message.id, {
+      onDelete: "set null",
+    }),
+    waMessageId: text("wa_message_id"),
+    dispatchId: text("dispatch_id"),
+    status: text("status", {
+      enum: [
+        "pending_send",
+        "sending",
+        "accepted",
+        "persisted",
+        "failed_definitive",
+        "uncertain",
+        "reconciled_by_webhook",
+      ],
+    })
+      .notNull()
+      .default("pending_send"),
+    errorCode: text("error_code"),
+    /** Mensaje sanitizado; jamás guarda tokens, cabeceras, payloads crudos ni Base64. */
+    errorMessage: text("error_message"),
+    httpStatus: integer("http_status"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+    /** Nullable: solo se fija al entrar a un estado terminal resuelto. */
+    resolvedAt: timestamp("resolved_at"),
+  },
+  (t) => [
+    uniqueIndex("woa_org_conv_idemp_uq")
+      .on(t.organizationId, t.conversationId, t.clientIdempotencyKey)
+      .where(sql`${t.clientIdempotencyKey} IS NOT NULL`),
+    uniqueIndex("woa_org_wa_message_uq")
+      .on(t.organizationId, t.waMessageId)
+      .where(sql`${t.waMessageId} IS NOT NULL`),
+    index("woa_org_conv_status_idx").on(
+      t.organizationId,
+      t.conversationId,
+      t.status,
+      t.createdAt
+    ),
+    index("woa_org_gen_wa_idx").on(
+      t.organizationId,
+      t.evolutionGenerationId,
+      t.waMessageId
+    ),
+    index("woa_org_msg_idx").on(t.organizationId, t.messageId),
+    check(
+      "woa_resolved_at_ck",
+      sql`(${t.status} IN ('persisted', 'failed_definitive', 'reconciled_by_webhook') AND ${t.resolvedAt} IS NOT NULL) OR (${t.status} IN ('pending_send', 'sending', 'accepted', 'uncertain') AND ${t.resolvedAt} IS NULL)`
+    ),
+    check(
+      "woa_wa_message_ck",
+      sql`${t.status} NOT IN ('accepted', 'persisted', 'reconciled_by_webhook') OR ${t.waMessageId} IS NOT NULL`
+    ),
+    check(
+      "woa_evo_gen_ck",
+      sql`${t.providerKind} <> 'evolution' OR ${t.evolutionGenerationId} IS NOT NULL`
+    ),
+  ]
+);

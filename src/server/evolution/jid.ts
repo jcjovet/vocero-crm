@@ -157,3 +157,161 @@ export function jidToResolvedIdentity(
     profileName,
   };
 }
+
+function extractPrefixedLid(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.toLowerCase().startsWith(EVOLUTION_LID_PREFIX)) {
+    const id = trimmed.slice(EVOLUTION_LID_PREFIX.length).trim();
+    return id && /^[a-zA-Z0-9._-]+$/.test(id) ? id : null;
+  }
+  return null;
+}
+
+export type EvolutionRecipientResolution =
+  | {
+      ok: true;
+      /** Número normalizado aceptado en `number` por Evolution API v2.3.7. */
+      number: string;
+      /** JID individual completo para `key.remoteJid`. */
+      remoteJid: string;
+    }
+  | {
+      ok: false;
+      reason: "missing" | "lid_unresolvable" | "ambiguous" | "unsupported";
+      message: string;
+    };
+
+/**
+ * 076 (Fase 4) — Resuelve el destinatario saliente para Evolution API v2.3.7.
+ *
+ * Reglas de seguridad:
+ * - Jamás convierte automáticamente los dígitos de un `@lid` en teléfono.
+ * - En `v2.3.7`, un contacto `@lid` puro sin `phone` resoluble falla cerrado
+ *   (`lid_unresolvable`) porque `sendText`/lookup requieren número salvo parches posteriores.
+ * - Rechaza contactos con identificadores contradictorios (`ambiguous`).
+ */
+export function resolveEvolutionRecipient(contact: {
+  phone: string | null;
+  waUserId: string | null;
+  waIdentity: string;
+}): EvolutionRecipientResolution {
+  const lidUser = extractPrefixedLid(contact.waUserId);
+  const lidIdentity = extractPrefixedLid(contact.waIdentity);
+
+  if (lidUser && lidIdentity && lidUser !== lidIdentity) {
+    return {
+      ok: false,
+      reason: "ambiguous",
+      message: "El contacto tiene identificadores @lid contradictorios",
+    };
+  }
+
+  const rawIdentity = contact.waIdentity.trim();
+  if (
+    rawIdentity.startsWith("bsuid:") ||
+    rawIdentity.startsWith("ig:") ||
+    rawIdentity.startsWith("fb:") ||
+    rawIdentity.startsWith("tt:")
+  ) {
+    if (!contact.phone) {
+      return {
+        ok: false,
+        reason: "unsupported",
+        message: "La identidad del contacto no es compatible con Evolution API",
+      };
+    }
+  }
+
+  const phone = contact.phone ? parsePhoneFromCandidate(contact.phone) : null;
+  if (contact.phone && !phone) {
+    return {
+      ok: false,
+      reason: "unsupported",
+      message: "El teléfono del contacto no tiene formato válido para Evolution API",
+    };
+  }
+
+  if (phone) {
+    const identityPhone = !lidIdentity ? parsePhoneFromCandidate(contact.waIdentity) : null;
+    if (identityPhone && identityPhone !== phone) {
+      return {
+        ok: false,
+        reason: "ambiguous",
+        message: "El contacto tiene dos teléfonos contradictorios",
+      };
+    }
+    return {
+      ok: true,
+      number: phone,
+      remoteJid: `${phone}@s.whatsapp.net`,
+    };
+  }
+
+  if (lidUser || lidIdentity) {
+    return {
+      ok: false,
+      reason: "lid_unresolvable",
+      message:
+        "El contacto solo cuenta con identificador @lid sin número telefónico resoluble en Evolution API v2.3.7",
+    };
+  }
+
+  return {
+    ok: false,
+    reason: "missing",
+    message: "El contacto no tiene número telefónico válido para enviar por Evolution API",
+  };
+}
+
+/**
+ * Obtiene el `remoteJid` conocido de un contacto incluso para acciones de key
+ * sobre mensajes existentes (p. ej. lectura/reacción), sin fabricar teléfonos a
+ * partir de un LID.
+ */
+export function resolveEvolutionRemoteJid(contact: {
+  phone: string | null;
+  waUserId: string | null;
+  waIdentity: string;
+}): string | null {
+  const rec = resolveEvolutionRecipient(contact);
+  if (rec.ok) return rec.remoteJid;
+  const lid = extractPrefixedLid(contact.waUserId) ?? extractPrefixedLid(contact.waIdentity);
+  return lid ? `${lid}@lid` : null;
+}
+
+export type EvolutionExtractedKeyId =
+  | { ok: true; keyId: string }
+  | { ok: false; reason: "empty" | "cross_tenant" | "incompatible_provider" };
+
+/**
+ * Convierte un `wa_message_id` almacenado en Vocero (`evo:<orgId>:<keyId>`)
+ * al `key.id` remoto limpio exigido por WhatsApp/Evolution. Jamás permite filtrar
+ * el prefijo `evo:<orgId>:` ni referencias de otra organización o de Meta (`wamid.`).
+ */
+export function extractEvolutionRawKeyId(
+  organizationId: string,
+  waMessageId: string | null | undefined
+): EvolutionExtractedKeyId {
+  const trimmed = waMessageId?.trim();
+  if (!trimmed) return { ok: false, reason: "empty" };
+
+  if (trimmed.startsWith("wamid.")) {
+    return { ok: false, reason: "incompatible_provider" };
+  }
+
+  if (trimmed.startsWith("evo:")) {
+    const expectedPrefix = `evo:${organizationId}:`;
+    if (!trimmed.startsWith(expectedPrefix)) {
+      return { ok: false, reason: "cross_tenant" };
+    }
+    const rest = trimmed.slice(expectedPrefix.length);
+    const sep = rest.indexOf(":");
+    const rawKeyId = (sep >= 0 ? rest.slice(sep + 1) : rest).trim();
+    if (!rawKeyId) return { ok: false, reason: "empty" };
+    return { ok: true, keyId: rawKeyId };
+  }
+
+  return { ok: true, keyId: trimmed };
+}

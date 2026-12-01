@@ -20,9 +20,10 @@ export type DbExecutor = Pick<ReturnType<typeof getDb>, "select" | "insert" | "u
 export async function pausarIaPorRespuestaManual(
   organizationId: string,
   conversationId: string,
-  executor?: DbExecutor
+  executor?: DbExecutor,
+  opts?: { causalAt?: Date }
 ): Promise<boolean> {
-  const ahora = new Date();
+  const ahora = opts?.causalAt ?? new Date();
   const db = executor ?? getDb();
   const paused = await db
     .update(schema.conversation)
@@ -36,6 +37,7 @@ export async function pausarIaPorRespuestaManual(
       and(
         eq(schema.conversation.organizationId, organizationId),
         eq(schema.conversation.id, conversationId),
+        eq(schema.conversation.aiEnabled, true),
         isNull(schema.conversation.handoffAt)
       )
     )

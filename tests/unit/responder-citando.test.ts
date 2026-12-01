@@ -95,10 +95,16 @@ vi.mock("@/lib/db", async (importOriginal) => {
     ...original,
     getDb: () => {
       const dbMock = {
-        select: () => {
-          const rows = h.selectRows.shift() ?? [];
-          return chain(() => rows);
-        },
+        select: () => ({
+          ...chain(() => []),
+          from: (table: unknown) => {
+            if (table === schema.evolutionCredentials) {
+              return chain(() => []);
+            }
+            const rows = h.selectRows.shift() ?? [];
+            return chain(() => rows);
+          },
+        }),
         insert: (table: unknown) => {
           let values: Record<string, unknown> = {};
           const c = chain(() => [

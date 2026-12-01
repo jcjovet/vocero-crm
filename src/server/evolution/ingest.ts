@@ -5,7 +5,7 @@ import { applyStatusUpdate, MissingTargetMessageError } from "@/server/inbox/sta
 import { aplicarReaccionWhatsApp } from "@/server/inbox/reacciones";
 import { aplicarEdicionWhatsApp } from "@/server/inbox/ediciones";
 import type { WebhookProcessContext } from "@/server/webhooks/procesar";
-import { evolutionEnabled } from "./flag";
+import { evolutionAutoReplyEnabled, evolutionEnabled } from "./flag";
 import {
   type EvolutionCredentials,
   getEvolutionCredentialsByInstanceName,
@@ -53,6 +53,32 @@ const lastConnectionEventAtByCredId = new Map<string, number>();
 
 export function resetEvolutionConnectionWatermarksForTests(): void {
   lastConnectionEventAtByCredId.clear();
+}
+
+function attachVerifiedEvolutionMediaAuth(
+  media: import("@/server/inbox/ingest").MediaInput | null,
+  creds: EvolutionCredentials
+): import("@/server/inbox/ingest").MediaInput | null {
+  if (!media || media.fetchStatus !== "pending" || !media.waMediaId?.startsWith("evo:")) {
+    return media;
+  }
+  const basePayload =
+    media.payload && typeof media.payload === "object"
+      ? { ...(media.payload as Record<string, unknown>) }
+      : {};
+  delete basePayload.evolutionAuth;
+  return {
+    ...media,
+    payload: {
+      ...basePayload,
+      evolutionAuth: {
+        credentialId: creds.id,
+        generationId: creds.id,
+        instanceId: creds.instanceId ?? null,
+        instanceName: creds.instanceName,
+      },
+    },
+  };
 }
 
 function parseEvolutionEventTimestamp(raw?: string | null): Date | null {
@@ -288,6 +314,7 @@ export async function processEvolutionWebhookPayload(
               media: null,
               replyToWaMessageId,
               sinVista: true,
+              evolutionGenerationId: creds.id,
             });
           } else {
             await ingestInboundMessage({
@@ -305,6 +332,8 @@ export async function processEvolutionWebhookPayload(
           continue;
         }
 
+        const verifiedMedia = attachVerifiedEvolutionMediaAuth(action.media, creds);
+
         if (action.fromMe) {
           await ingestManualEcho({
             organizationId,
@@ -313,9 +342,10 @@ export async function processEvolutionWebhookPayload(
             type: action.type,
             text: action.text,
             timestamp: action.timestamp,
-            media: action.media,
+            media: verifiedMedia,
             replyToWaMessageId,
             sinVista: false,
+            evolutionGenerationId: creds.id,
           });
         } else {
           await ingestInboundMessage({
@@ -325,11 +355,11 @@ export async function processEvolutionWebhookPayload(
             type: action.type,
             text: action.text,
             timestamp: action.timestamp,
-            media: action.media,
+            media: verifiedMedia,
             replyToWaMessageId,
-            // Fase 3: persistimos el mensaje entrante sin despertar despacho automático
-            // hasta habilitar el transporte de salida Evolution en Fase 4.
-            despertar: false,
+            // Fase 4: el despertar automático de Evolution queda deshabilitado por
+            // defecto (`EVOLUTION_AI_ENABLED=off`) hasta validar en entorno real.
+            despertar: evolutionAutoReplyEnabled(),
           });
         }
       }

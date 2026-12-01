@@ -477,6 +477,16 @@ export async function sendTemplate(input: {
     );
   }
 
+  const evo = await import("@/server/evolution/credentials").then((m) =>
+    m.getEvolutionCredentialsByOrg(input.organizationId)
+  );
+  if (evo) {
+    throw new TemplateError(
+      "invalid",
+      "Las plantillas aprobadas solo aplican a WhatsApp Cloud API de Meta"
+    );
+  }
+
   const creds = await getCredentialsByOrg(input.organizationId);
   if (!creds) throw new TemplateError("not_connected", "Sin número conectado");
   if (creds.status === "reconnect_required") {

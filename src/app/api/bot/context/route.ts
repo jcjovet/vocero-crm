@@ -5,7 +5,8 @@ import { requireBotKey, resolveInstanceOrg } from "@/server/bot/auth";
 import { serializeFicha } from "@/server/bot/ficha";
 import { findContactByIdentity } from "@/server/inbox/identity";
 import { isWindowOpen, windowRemainingMs } from "@/server/inbox/window";
-import { windowMsFor } from "@/server/channels/capabilities";
+import { windowMsForConnection } from "@/server/channels/capabilities";
+import { getActiveWhatsAppProviderKind } from "@/server/whatsapp/provider";
 import { citasParaContexto } from "@/server/agenda/context";
 import { anuncioDelContacto } from "@/server/attribution/store";
 import { siguientesDelLead } from "@/server/bot/stage";
@@ -102,7 +103,7 @@ export async function GET(req: Request) {
     return apiError(404, "not_found", "Conversación no encontrada");
   }
 
-  const [leadRows, booking, anuncio] = await Promise.all([
+  const [leadRows, booking, anuncio, waProviderKind] = await Promise.all([
     db
       .select({ lead: schema.lead, stage: schema.pipelineStage })
       .from(schema.lead)
@@ -119,10 +120,14 @@ export async function GET(req: Request) {
       .limit(1),
     citasParaContexto(organizationId, contact.id),
     anuncioDelContacto(organizationId, contact.id),
+    conversation.channel === "whatsapp"
+      ? getActiveWhatsAppProviderKind(organizationId)
+      : Promise.resolve(null),
   ]);
   const nextStages = leadRows[0]
     ? await siguientesDelLead(organizationId, leadRows[0].lead.stageId)
     : [];
+  const effectiveWindowMs = windowMsForConnection(conversation.channel, waProviderKind);
 
   return Response.json({
     contact: {
@@ -142,17 +147,15 @@ export async function GET(req: Request) {
       // aunque el flag siga en true.
       aiEnabled: conversation.aiEnabled && !conversation.handoffAt,
       handoffAt: conversation.handoffAt?.toISOString() ?? null,
-      // 022: la ventana es la del canal de la conversación.
-      windowOpen: isWindowOpen(
-        conversation.lastInboundAt,
-        new Date(),
-        windowMsFor(conversation.channel)
-      ),
-      windowRemainingMs: windowRemainingMs(
-        conversation.lastInboundAt,
-        new Date(),
-        windowMsFor(conversation.channel)
-      ),
+      // 022/076: la ventana depende del canal y proveedor WhatsApp activo.
+      windowOpen:
+        waProviderKind === "evolution" && conversation.channel === "whatsapp"
+          ? true
+          : isWindowOpen(conversation.lastInboundAt, new Date(), effectiveWindowMs),
+      windowRemainingMs:
+        waProviderKind === "evolution" && conversation.channel === "whatsapp"
+          ? Number.MAX_SAFE_INTEGER
+          : windowRemainingMs(conversation.lastInboundAt, new Date(), effectiveWindowMs),
     },
     lead: leadRows[0]
       ? { id: leadRows[0].lead.id, stageName: leadRows[0].stage.name, nextStages }

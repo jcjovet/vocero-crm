@@ -1,5 +1,9 @@
 import { z } from "zod";
 import { apiError, parseBody, withAuth } from "@/lib/api";
+import {
+  extractIdempotencyKeyHeader,
+  sendErrorResponse,
+} from "@/server/http/send-error";
 import { getConversation } from "@/server/inbox/queries";
 import { capabilitiesFor } from "@/server/channels/capabilities";
 import { ForwardImageError, forwardImage } from "@/server/inbox/forward-image";
@@ -19,20 +23,6 @@ const bodySchema = z
   })
   .strict();
 
-const SEND_ERROR_STATUS: Record<SendError["code"], number> = {
-  sandbox_violation: 403,
-  not_connected: 409,
-  reconnect_required: 409,
-  window_closed: 409,
-  message_limit: 409,
-  text_too_long: 422,
-  meta_error: 422,
-  meta_unavailable: 503,
-  upload_failed: 502,
-  // 039: el reenvío nunca cita, pero el mapa cubre todo `SendError`.
-  reply_unavailable: 422,
-};
-
 /**
  * 042 — Reenvía a ESTA conversación la imagen de un mensaje del historial
  * (`{ sourceMessageId, caption? }`). Destino y origen se resuelven dentro de
@@ -40,6 +30,9 @@ const SEND_ERROR_STATUS: Record<SendError["code"], number> = {
  */
 export const POST = withAuth(async (session, req: Request, ctx: Params) => {
   const { id } = await ctx.params;
+  const idem = extractIdempotencyKeyHeader(req);
+  if (!idem.ok) return idem.response;
+
   const target = await getConversation(session.organizationId, id);
   if (!target) return apiError(404, "not_found", "Conversación no encontrada");
   if (target.conversation.isTest) {
@@ -56,6 +49,8 @@ export const POST = withAuth(async (session, req: Request, ctx: Params) => {
       organizationId: session.organizationId,
       conversationId: id,
       ...body.data,
+      idempotencyKey: idem.key,
+      idempotencyContext: `forward-image:${session.userId ?? "session"}`,
     });
     // 068: reenviar lo hace una persona: la IA se hace a un lado.
     await pausarIaTrasEnvioDeLaBandeja(session.organizationId, id);
@@ -66,7 +61,7 @@ export const POST = withAuth(async (session, req: Request, ctx: Params) => {
       return apiError(err.code === "too_large" ? 413 : 415, err.code, err.message);
     }
     if (err instanceof SendError) {
-      return apiError(SEND_ERROR_STATUS[err.code], err.code, err.message);
+      return sendErrorResponse(err);
     }
     throw err;
   }

@@ -27,6 +27,10 @@ import { onLeadActivity } from "@/server/inbox/lead-activity";
 import { despachoActivo } from "@/server/brains/config";
 import { despacharAlCerebro } from "@/server/dispatch/encolar";
 import { pausarIaPorRespuestaManual } from "@/server/inbox/pausa-manual";
+import {
+  findAttemptForEvolutionEcho,
+  markAttemptReconciledByWebhookInTx,
+} from "@/server/inbox/outbound-attempts";
 import { registrarReaccionWhatsApp } from "@/server/inbox/reacciones";
 import { esReaccionable, type ReaccionDto } from "@/lib/reacciones";
 import { registrarEdicionWhatsApp } from "@/server/inbox/ediciones";
@@ -486,6 +490,8 @@ export async function ingestManualEcho(input: {
   media?: MediaInput | null;
   replyToWaMessageId?: string | null;
   sinVista?: boolean;
+  /** 076 (4.1): identidad histórica de generación Evolution verificada en servidor. */
+  evolutionGenerationId?: string | null;
 }): Promise<void> {
   const db = getDb();
   const { organizationId } = input;
@@ -502,10 +508,21 @@ export async function ingestManualEcho(input: {
   const sinVista = input.sinVista ?? tipoDeEntrante(input.type) === "sin_vista";
   const mediaInput = sinVista ? null : (input.media ?? null);
 
-  // Atomicidad SQL: inserción del mensaje, media_asset, marca temporal y
-  // pausa manual de la IA corren dentro de una misma transacción corta.
-  // SSE y descargas externas permanecen estrictamente post-commit.
+  // Atomicidad SQL: inserción del mensaje, media_asset, marca temporal,
+  // reconciliación exacta contra `whatsapp_outbound_attempts` y pausa manual de
+  // la IA corren dentro de una misma transacción corta.
   const committed = await db.transaction(async (tx) => {
+    const matchedAttempt = input.evolutionGenerationId
+      ? await findAttemptForEvolutionEcho(tx, {
+          organizationId,
+          generationId: input.evolutionGenerationId,
+          waMessageId: input.waMessageId,
+        })
+      : null;
+
+    const resolvedOrigin = matchedAttempt?.origin ?? "manual";
+    const resolvedAiGenerated = resolvedOrigin === "ai";
+
     // Idempotencia dura: los mensajes ya registrados (o echoes repetidos) no
     // duplican efectos — mismo wa_message_id → sin inserción ni handoff extra.
     const inserted = await tx
@@ -519,7 +536,9 @@ export async function ingestManualEcho(input: {
         type: input.type,
         text: sinVista ? null : input.text,
         status: "sent",
-        origin: "manual",
+        aiGenerated: resolvedAiGenerated,
+        origin: resolvedOrigin,
+        mediaAssetId: matchedAttempt?.mediaAssetId ?? null,
         // 039: el dueño también cita desde el teléfono.
         replyToWaMessageId: input.replyToWaMessageId ?? null,
         waTimestamp,
@@ -529,9 +548,18 @@ export async function ingestManualEcho(input: {
     const message = inserted[0];
     if (!message) return null; // duplicado
 
-    const asset = mediaInput
-      ? await insertMediaAssetInTx(tx, organizationId, message.id, mediaInput)
-      : null;
+    if (matchedAttempt) {
+      await markAttemptReconciledByWebhookInTx(tx, matchedAttempt.id, {
+        organizationId,
+        messageId: message.id,
+        waMessageId: input.waMessageId,
+      });
+    }
+
+    const asset =
+      !matchedAttempt?.mediaAssetId && mediaInput
+        ? await insertMediaAssetInTx(tx, organizationId, message.id, mediaInput)
+        : null;
 
     // Solo lastMessageAt: un mensaje del negocio NUNCA abre la ventana de 24 h.
     await tx
@@ -539,9 +567,12 @@ export async function ingestManualEcho(input: {
       .set({ lastMessageAt: waTimestamp, updatedAt: new Date() })
       .where(eq(schema.conversation.id, conversation.id));
 
-    // Pausa automática de la IA, idempotente y atómica (solo si no hay handoff).
-    // 068: la misma que usa la Bandeja (`pausa-manual.ts`).
-    await pausarIaPorRespuestaManual(organizationId, conversation.id, tx);
+    // Solo pausa como manual_reply si NO existe evidencia exacta de envío IA propio.
+    if (!resolvedAiGenerated) {
+      await pausarIaPorRespuestaManual(organizationId, conversation.id, tx, {
+        causalAt: message.createdAt,
+      });
+    }
 
     return {
       message: asset ? { ...message, mediaAssetId: asset.id } : message,
@@ -747,7 +778,9 @@ export function serializeMessage(
   /** 039: el mensaje citado ya resuelto (`resolverCitas`); null si no está. */
   cita: CitaEncontrada | null = null,
   /** 072: sus reacciones (`reaccionesDe`); un mensaje nuevo no tiene. */
-  reactions: ReaccionDto[] = []
+  reactions: ReaccionDto[] = [],
+  /** 076 (4.1): estado incierto durable de entrega (para UI Fase 5). */
+  uncertainty: { attemptId: string; hint: string } | null = null
 ) {
   return {
     id: m.id,
@@ -783,6 +816,13 @@ export function serializeMessage(
     editedAt: m.editedAt ? m.editedAt.toISOString() : null,
     /** 074: lo que decía antes de la primera edición. */
     originalText: m.editedAt ? m.originalText : null,
+    ...(uncertainty
+      ? {
+          deliveryUncertainty: true,
+          attemptId: uncertainty.attemptId,
+          deliveryHint: uncertainty.hint,
+        }
+      : {}),
     createdAt: (m.waTimestamp ?? m.createdAt).toISOString(),
   };
 }

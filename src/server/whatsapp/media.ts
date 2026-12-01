@@ -1,4 +1,4 @@
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { getDb, schema } from "@/lib/db";
 import { getEnv } from "@/lib/env";
 import { borrarMedia, guardarMedia, leerMedia, rutaEnDisco } from "@/lib/storage/medios";
@@ -8,6 +8,10 @@ import {
   type Credentials,
 } from "@/server/whatsapp/credentials";
 import { isForbiddenUploadMime } from "@/server/whatsapp/media-headers";
+import {
+  assertSafeMediaBinary,
+  MediaBinaryValidationError,
+} from "@/server/whatsapp/media-magic";
 import { descargarAdjuntoRemoto } from "@/server/inbox/descarga-remota";
 import {
   origenOf,
@@ -110,6 +114,23 @@ export function validateOutgoing(mimeConParametros: string, sizeBytes: number) {
   return kind;
 }
 
+/** Valida estrictamente un sticker saliente (WebP <= 100 KB). */
+export function validateOutgoingSticker(mimeConParametros: string, sizeBytes: number): void {
+  const mime = mimeConParametros.split(";")[0]!.trim().toLowerCase();
+  if (!MEDIA_LIMITS.sticker.mimes.test(mime)) {
+    throw new MediaValidationError(
+      "unsupported_type",
+      "Los stickers de WhatsApp deben ser WebP válido (image/webp)"
+    );
+  }
+  if (sizeBytes > MEDIA_LIMITS.sticker.maxBytes) {
+    throw new MediaValidationError(
+      "too_large",
+      `El archivo excede el límite de ${MEDIA_LIMITS.sticker.label}`
+    );
+  }
+}
+
 /* ---------- Disco local ---------- */
 
 /** Ruta absoluta del archivo de un asset en el volumen local (solo el disco). */
@@ -201,6 +222,89 @@ export async function downloadGraphMedia(
   };
 }
 
+const MAX_EVOLUTION_MEDIA_RETRIES = 3;
+
+type EvolutionStoredKey = {
+  id: string;
+  remoteJid?: string;
+  fromMe?: boolean;
+};
+
+type EvolutionStoredAuth = {
+  credentialId: string;
+  generationId: string;
+  instanceId: string | null;
+  instanceName: string;
+};
+
+function parseEvolutionMediaPayload(payload: unknown): {
+  key: EvolutionStoredKey | null;
+  auth: EvolutionStoredAuth | null;
+  blockedViewOnce: boolean;
+} {
+  if (!payload || typeof payload !== "object") {
+    return { key: null, auth: null, blockedViewOnce: false };
+  }
+  const rec = payload as Record<string, unknown>;
+  if ("viewOnceUnsupported" in rec && rec.viewOnceUnsupported) {
+    return { key: null, auth: null, blockedViewOnce: true };
+  }
+  const rawKey = rec.evolutionKey;
+  if (!rawKey || typeof rawKey !== "object") {
+    return { key: null, auth: null, blockedViewOnce: false };
+  }
+  const k = rawKey as Record<string, unknown>;
+  const id = typeof k.id === "string" ? k.id.trim() : "";
+  if (!id || id === "view_once") {
+    return { key: null, auth: null, blockedViewOnce: false };
+  }
+
+  let auth: EvolutionStoredAuth | null = null;
+  const rawAuth = rec.evolutionAuth;
+  if (rawAuth && typeof rawAuth === "object") {
+    const a = rawAuth as Record<string, unknown>;
+    const credentialId =
+      typeof a.credentialId === "string" ? a.credentialId.trim() : "";
+    const generationId =
+      typeof a.generationId === "string" ? a.generationId.trim() : credentialId;
+    const instanceName =
+      typeof a.instanceName === "string" ? a.instanceName.trim() : "";
+    const instanceId =
+      typeof a.instanceId === "string" && a.instanceId.trim()
+        ? a.instanceId.trim()
+        : null;
+    if (credentialId && generationId && instanceName) {
+      auth = { credentialId, generationId, instanceId, instanceName };
+    }
+  }
+
+  return {
+    key: {
+      id,
+      remoteJid: typeof k.remoteJid === "string" && k.remoteJid.trim() ? k.remoteJid.trim() : undefined,
+      fromMe: typeof k.fromMe === "boolean" ? k.fromMe : undefined,
+    },
+    auth,
+    blockedViewOnce: false,
+  };
+}
+
+function evolutionRetryCountFromError(fetchError: string | null | undefined): number {
+  if (!fetchError) return 0;
+  const match = /^\[intento (\d+)\/\d+\]/.exec(fetchError);
+  return match ? Number(match[1]) || 0 : 0;
+}
+
+/**
+ * Evita descargas HTTP concurrentes del mismo adjunto dentro del mismo proceso
+ * (p. ej. post-commit de ingesta + lectura on-demand), preservando el conteo de
+ * reintentos de Evolution.
+ */
+const inflightAssetFetches = new Map<
+  string,
+  Promise<typeof schema.mediaAsset.$inferSelect | null>
+>();
+
 /**
  * Garantiza que el asset esté en disco (`fetchStatus=available`).
  * Se usa en la descarga in-process post-ingesta Y on-demand desde la ruta de
@@ -216,6 +320,12 @@ export async function ensureAssetAvailable(
    */
   opts: { forzar?: boolean } = {}
 ): Promise<typeof schema.mediaAsset.$inferSelect | null> {
+  const flightKey = `${organizationId}:${assetId}`;
+  const activeFlight = inflightAssetFetches.get(flightKey);
+  if (activeFlight) {
+    return activeFlight;
+  }
+
   const db = getDb();
   const rows = await db
     .select()
@@ -226,18 +336,130 @@ export async function ensureAssetAvailable(
   if (!asset || asset.organizationId !== organizationId) return null;
   if (asset.fetchStatus === "available" && !opts.forzar) return asset;
 
+  // Re-comprobar tras el SELECT por si otra corrutina inició la descarga justo antes.
+  const racedFlight = inflightAssetFetches.get(flightKey);
+  if (racedFlight) {
+    return racedFlight;
+  }
+
+  const runPromise = runEnsureAssetDownload(db, organizationId, assetId, asset, opts).finally(
+    () => {
+      if (inflightAssetFetches.get(flightKey) === runPromise) {
+        inflightAssetFetches.delete(flightKey);
+      }
+    }
+  );
+  inflightAssetFetches.set(flightKey, runPromise);
+  return runPromise;
+}
+
+async function runEnsureAssetDownload(
+  db: ReturnType<typeof getDb>,
+  organizationId: string,
+  assetId: string,
+  asset: typeof schema.mediaAsset.$inferSelect,
+  opts: { forzar?: boolean }
+): Promise<typeof schema.mediaAsset.$inferSelect | null> {
+
   // 074: Instagram, Messenger y TikTok traen una URL firmada en vez de un id
   // de Graph. location/contacts no tienen ninguna de las dos: no hay binario.
   const sourceUrl = sourceUrlOf(asset.payload);
   if (!asset.waMediaId && !sourceUrl) return null;
 
-  // 076: los adjuntos de Evolution usan `waMediaId = "evo:<keyId>"` y su
-  // descarga vía getBase64FromMediaMessage se habilitará en Fase 4; jamás
-  // intentar descargarlos contra Meta Graph API.
-  if (asset.waMediaId?.startsWith("evo:")) return null;
-
   let descargar: () => Promise<{ data: Buffer; mimeType: string | null; fileSize: number }>;
-  if (asset.waMediaId) {
+  let isEvolutionDownload = false;
+  let prevEvoAttempts = 0;
+
+  if (asset.waMediaId?.startsWith("evo:")) {
+    isEvolutionDownload = true;
+
+    // 076 (Protección visualización única): jamás descargar ni reconstruir
+    // mensajes viewOnce (ni aunque alguien intente forzar un asset manipulado).
+    if (asset.waMediaId === "evo:view_once") return null;
+    if (asset.kind === "location" || asset.kind === "contacts") return null;
+    const parsedMeta = parseEvolutionMediaPayload(asset.payload);
+    if (parsedMeta.blockedViewOnce || !parsedMeta.key) return null;
+
+    // Verificar también que el mensaje dueño en Postgres pertenece a esta org
+    // y no fue marcado como view_once / sin vista.
+    const linkedMessages = await db
+      .select({ id: schema.message.id, type: schema.message.type })
+      .from(schema.message)
+      .where(
+        and(
+          eq(schema.message.organizationId, organizationId),
+          eq(schema.message.mediaAssetId, asset.id)
+        )
+      )
+      .limit(1);
+    if (!linkedMessages[0] || linkedMessages[0].type === "view_once") {
+      return null;
+    }
+
+    // 076 (4.1): Exigir identidad verificada de generación original; los
+    // adjuntos heredados sin `evolutionAuth` NO se rellenan con la conexión vigente.
+    const storedAuth = parsedMeta.auth;
+    if (!storedAuth) {
+      return null;
+    }
+
+    prevEvoAttempts = evolutionRetryCountFromError(asset.fetchError);
+    if (!opts.forzar && asset.fetchStatus === "failed" && prevEvoAttempts >= MAX_EVOLUTION_MEDIA_RETRIES) {
+      return null;
+    }
+
+    const { resolveWhatsAppTransport } = await import("@/server/whatsapp/provider");
+    let resolved: Awaited<ReturnType<typeof resolveWhatsAppTransport>>;
+    try {
+      resolved = await resolveWhatsAppTransport(organizationId);
+    } catch {
+      // Sin fallback hacia Meta cuando Evolution está apagado, desconectado o en conflicto.
+      return null;
+    }
+    if (resolved.connection.kind !== "evolution") {
+      // Un adjunto evo: jamás se descarga contra Meta Graph API.
+      return null;
+    }
+
+    const activeCreds = resolved.connection.credentials;
+    const matchesOriginalGeneration =
+      activeCreds.id === storedAuth.credentialId &&
+      activeCreds.id === storedAuth.generationId &&
+      activeCreds.instanceName === storedAuth.instanceName &&
+      (!storedAuth.instanceId || activeCreds.instanceId === storedAuth.instanceId);
+
+    if (!matchesOriginalGeneration) {
+      await db
+        .update(schema.mediaAsset)
+        .set({
+          fetchStatus: "failed",
+          fetchError:
+            "La instancia original del adjunto fue reemplazada; no se descarga con la nueva sesión",
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.mediaAsset.id, assetId));
+      return null;
+    }
+
+    const limit =
+      MEDIA_LIMITS[asset.kind as keyof typeof MEDIA_LIMITS]?.maxBytes ??
+      MEDIA_LIMITS.document.maxBytes;
+    const evoKey = parsedMeta.key;
+
+    descargar = async () => {
+      const downloaded = await resolved.transport.downloadMedia({
+        waMediaId: evoKey.id,
+        remoteJid: evoKey.remoteJid,
+        fromMe: evoKey.fromMe,
+        maxBytes: limit,
+      });
+      return {
+        data: downloaded.data,
+        mimeType: downloaded.mimeType,
+        fileSize: downloaded.fileSize,
+      };
+    };
+  } else if (asset.waMediaId) {
     const creds = await getCredentialsByOrg(organizationId);
     if (!creds) return null;
     const waMediaId = asset.waMediaId;
@@ -250,6 +472,22 @@ export async function ensureAssetAvailable(
 
   try {
     const { data, mimeType, fileSize } = await descargar();
+    if (mimeType && isForbiddenUploadMime(mimeType)) {
+      throw new MediaValidationError(
+        "unsupported_type",
+        "Tipo de archivo prohibido recibido del proveedor"
+      );
+    }
+    try {
+      assertSafeMediaBinary(data, mimeType ?? asset.mimeType, {
+        requireMagic: isEvolutionDownload,
+      });
+    } catch (binErr) {
+      if (binErr instanceof MediaBinaryValidationError) {
+        throw new MediaValidationError("unsupported_type", binErr.message);
+      }
+      throw binErr;
+    }
     const storagePath = await saveMediaFile(organizationId, assetId, data, mimeType ?? undefined);
     const updated = await db
       .update(schema.mediaAsset)
@@ -265,7 +503,10 @@ export async function ensureAssetAvailable(
       .returning();
     return updated[0] ?? null;
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const message = isEvolutionDownload
+      ? `[intento ${Math.min(prevEvoAttempts + 1, MAX_EVOLUTION_MEDIA_RETRIES)}/${MAX_EVOLUTION_MEDIA_RETRIES}] ${rawMsg}`
+      : rawMsg;
     await db
       .update(schema.mediaAsset)
       .set({ fetchStatus: "failed", fetchError: message, updatedAt: new Date() })

@@ -29,6 +29,17 @@ export const cuerpoRespuesta = z.object({
    * un fallo. Mismo nombre que en Vocero Cloud.
    */
   dropIfSuperseded: z.boolean().optional(),
+  /**
+   * 076 (4.1) — Clave opcional por acción saliente del cerebro (no usar
+   * `dispatchId` como clave única si un turno emite varios mensajes).
+   */
+  idempotencyKey: z
+    .string()
+    .trim()
+    .min(1)
+    .max(128)
+    .regex(/^[A-Za-z0-9_.:-]+$/)
+    .optional(),
 });
 
 export type CuerpoRespuesta = z.infer<typeof cuerpoRespuesta>;

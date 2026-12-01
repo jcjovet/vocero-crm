@@ -14,6 +14,8 @@ import { leerConfigEvolution } from "./config";
  */
 
 export const DEFAULT_EVOLUTION_TIMEOUT_MS = 15_000;
+export const DEFAULT_EVOLUTION_MAX_RESPONSE_BYTES = 1 * 1024 * 1024;
+export const MAX_EVOLUTION_MEDIA_RESPONSE_BYTES_CAP = 140 * 1024 * 1024;
 
 export type EvolutionErrorCode =
   | "not_configured"
@@ -21,6 +23,8 @@ export type EvolutionErrorCode =
   | "aborted"
   | "network_error"
   | "redirect_blocked"
+  | "response_too_large"
+  | "rate_limited"
   | "invalid_json"
   | "invalid_response"
   | "unauthorized"
@@ -47,6 +51,7 @@ export class EvolutionApiError extends Error {
 
 export type EvolutionClientOptions = {
   timeoutMs?: number;
+  maxResponseBytes?: number;
   signal?: AbortSignal;
   env?: Record<string, string | undefined>;
 };
@@ -114,7 +119,7 @@ const nonEmptyOrNull = (v: string | null | undefined): string | null => {
 
 export const INSTANCE_NAME_RE = /^[a-zA-Z0-9_-]{3,64}$/;
 
-function assertValidInstanceName(instanceName: string): string {
+export function assertValidInstanceName(instanceName: string): string {
   if (!INSTANCE_NAME_RE.test(instanceName)) {
     throw new EvolutionApiError(
       "Nombre de instancia Evolution inválido",
@@ -298,6 +303,13 @@ function mapHttpError(status: number): { code: EvolutionErrorCode; retryable: bo
       message: "Conflicto de estado o instancia existente en Evolution API",
     };
   }
+  if (status === 429) {
+    return {
+      code: "rate_limited",
+      retryable: false,
+      message: "Evolution API limitó la tasa de solicitudes (HTTP 429)",
+    };
+  }
   if (status >= 500) {
     return {
       code: "http_error",
@@ -312,10 +324,137 @@ function mapHttpError(status: number): { code: EvolutionErrorCode; retryable: bo
   };
 }
 
-async function evolutionRequest<T>(
+function parseContentLengthHeader(headers: Headers | undefined): number | null {
+  const raw = headers?.get("content-length")?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return null;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+}
+
+async function readResponseTextBounded(
+  res: Response,
+  maxBytes: number,
+  didTimeout: () => boolean,
+  signal: AbortSignal,
+  externalSignal?: AbortSignal
+): Promise<string> {
+  const declaredLength = parseContentLengthHeader(res.headers);
+  if (declaredLength !== null && declaredLength > maxBytes) {
+    await res.body?.cancel().catch(() => {});
+    throw new EvolutionApiError(
+      "La respuesta de Evolution API excede el límite de tamaño permitido",
+      {
+        status: 413,
+        code: "response_too_large",
+        retryable: false,
+      }
+    );
+  }
+
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder("utf-8", { fatal: false });
+    const parts: string[] = [];
+    let totalBytes = 0;
+
+    let abortListener: (() => void) | null = null;
+    const abortRace = new Promise<never>((_, reject) => {
+      if (signal.aborted) {
+        reject(new Error("aborted"));
+        return;
+      }
+      abortListener = () => reject(new Error("aborted"));
+      signal.addEventListener("abort", abortListener, { once: true });
+    });
+
+    try {
+      while (true) {
+        const { done, value } = await Promise.race([reader.read(), abortRace]);
+        if (done) break;
+        if (!value) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          parts.length = 0;
+          await reader.cancel().catch(() => {});
+          throw new EvolutionApiError(
+            "La respuesta de Evolution API excede el límite de tamaño permitido",
+            {
+              status: 413,
+              code: "response_too_large",
+              retryable: false,
+            }
+          );
+        }
+        parts.push(decoder.decode(value, { stream: true }));
+      }
+      parts.push(decoder.decode());
+      const out = parts.join("");
+      parts.length = 0;
+      return out;
+    } catch (err) {
+      parts.length = 0;
+      await reader.cancel().catch(() => {});
+      if (err instanceof EvolutionApiError) throw err;
+      if (didTimeout()) {
+        throw new EvolutionApiError("Evolution API tardó demasiado en entregar la respuesta", {
+          status: 0,
+          code: "timeout",
+          retryable: true,
+        });
+      }
+      if (externalSignal?.aborted) {
+        throw new EvolutionApiError("Solicitud a Evolution API cancelada", {
+          status: 0,
+          code: "aborted",
+          retryable: false,
+        });
+      }
+      throw new EvolutionApiError("La conexión con Evolution API se interrumpió al leer la respuesta", {
+        status: 0,
+        code: "network_error",
+        retryable: true,
+      });
+    } finally {
+      if (abortListener) {
+        signal.removeEventListener("abort", abortListener);
+      }
+    }
+  }
+
+  let text: string;
+  try {
+    text = typeof res.text === "function" ? await res.text() : "";
+  } catch {
+    if (didTimeout()) {
+      throw new EvolutionApiError("Evolution API tardó demasiado en entregar la respuesta", {
+        status: 0,
+        code: "timeout",
+        retryable: true,
+      });
+    }
+    throw new EvolutionApiError("La conexión con Evolution API se interrumpió al leer la respuesta", {
+      status: 0,
+      code: "network_error",
+      retryable: true,
+    });
+  }
+  if (Buffer.byteLength(text, "utf8") > maxBytes) {
+    throw new EvolutionApiError(
+      "La respuesta de Evolution API excede el límite de tamaño permitido",
+      {
+        status: 413,
+        code: "response_too_large",
+        retryable: false,
+      }
+    );
+  }
+  return text;
+}
+
+export async function evolutionRequest<T>(
   path: string,
   opts: EvolutionClientOptions & {
-    method: "GET" | "POST" | "DELETE";
+    method: "GET" | "POST" | "PUT" | "DELETE";
     body?: unknown;
     schema: z.ZodType<T>;
   }
@@ -330,6 +469,10 @@ async function evolutionRequest<T>(
   }
 
   const timeoutMs = opts.timeoutMs ?? DEFAULT_EVOLUTION_TIMEOUT_MS;
+  const maxResponseBytes = Math.min(
+    Math.max(1024, opts.maxResponseBytes ?? DEFAULT_EVOLUTION_MAX_RESPONSE_BYTES),
+    MAX_EVOLUTION_MEDIA_RESPONSE_BYTES_CAP
+  );
   const { signal, didTimeout, cleanup } = composeSignal(timeoutMs, opts.signal);
   const url = `${cfg.baseUrl}${path}`;
 
@@ -370,7 +513,16 @@ async function evolutionRequest<T>(
   }
 
   try {
+    if (!res || typeof res !== "object") {
+      throw new EvolutionApiError("Respuesta vacía o inválida de Evolution API", {
+        status: 0,
+        code: "invalid_response",
+        retryable: false,
+      });
+    }
+
     if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) {
+      await res.body?.cancel().catch(() => {});
       throw new EvolutionApiError(
         "Evolution API intentó redirigir la solicitud; redirección bloqueada",
         {
@@ -381,9 +533,9 @@ async function evolutionRequest<T>(
       );
     }
 
-    const text = await res.text();
-
     if (!res.ok) {
+      // Para respuestas de error pequeñas no almacenamos payloads masivos; leemos acotado para liberar socket.
+      await readResponseTextBounded(res, 64 * 1024, didTimeout, signal, opts.signal).catch(() => "");
       const mapped = mapHttpError(res.status);
       throw new EvolutionApiError(mapped.message, {
         status: res.status,
@@ -391,6 +543,14 @@ async function evolutionRequest<T>(
         retryable: mapped.retryable,
       });
     }
+
+    const text = await readResponseTextBounded(
+      res,
+      maxResponseBytes,
+      didTimeout,
+      signal,
+      opts.signal
+    );
 
     let json: unknown;
     try {

@@ -4,7 +4,9 @@ import { scoped } from "@/lib/db/tenant";
 import { getEnv } from "@/lib/env";
 import { leerConfigDespacho } from "@/server/brains/config";
 import { rafagaDe } from "@/server/brains/deliver";
-import { windowMsFor } from "@/server/channels/capabilities";
+import { windowMsForConnection } from "@/server/channels/capabilities";
+import { inspectEvolutionAiGate } from "@/server/evolution/ai-guard";
+import { getEvolutionConnectionSummary } from "@/server/evolution/credentials";
 import { todoEsCierre } from "@/server/dispatch/cierres";
 import { encolarDespacho, type FilaDespacho } from "@/server/dispatch/outbox";
 import { programarTanda } from "@/server/dispatch/worker";
@@ -239,6 +241,15 @@ async function leer(fila: FilaDespacho, ahora: Date) {
     .orderBy(desc(schema.message.createdAt))
     .limit(1);
 
+  const [evo, evoAiGate] =
+    conv?.channel === "whatsapp"
+      ? await Promise.all([
+          getEvolutionConnectionSummary(org),
+          inspectEvolutionAiGate(org, { requireConnected: true }),
+        ])
+      : [null, { allowed: true as const }];
+  const agenteEncendido = perfil?.enabled === true && evoAiGate.allowed;
+
   const pendientes = conv ? await rafagaDe(org, conv.id, fila.messageIds ?? []) : [];
   return {
     pendientes,
@@ -247,14 +258,17 @@ async function leer(fila: FilaDespacho, ahora: Date) {
       hayPosterior: Boolean(posterior),
       hayRespuesta: Boolean(salida),
       despachoActivo: leerConfigDespacho().active,
-      agenteEncendido: perfil?.enabled === true,
+      agenteEncendido,
       conversacion: conv
         ? {
             isTest: conv.isTest,
             aiEnabled: conv.aiEnabled,
             handoffAt: conv.handoffAt,
             lastInboundAt: conv.lastInboundAt,
-            ventanaMs: windowMsFor(conv.channel),
+            ventanaMs: windowMsForConnection(
+              conv.channel,
+              evo ? "evolution" : "meta"
+            ),
           }
         : null,
       pendientes,

@@ -1,7 +1,6 @@
 import { and, eq } from "drizzle-orm";
 import { getDb, schema } from "@/lib/db";
-import { getEvolutionConnectionSummary } from "@/server/evolution/credentials";
-import { evolutionEnabled } from "@/server/evolution/flag";
+import { inspectEvolutionAiGate } from "@/server/evolution/ai-guard";
 import { encolarDespacho } from "@/server/dispatch/outbox";
 import { iniciarWorker, programarTanda } from "@/server/dispatch/worker";
 
@@ -47,12 +46,12 @@ export async function despacharAlCerebro(
     // camino.
     if (!conv.aiEnabled || conv.handoffAt || conv.isTest) return;
 
-    // 076 (Fase 3): el transporte saliente de Evolution se implementa en Fase 4;
-    // mientras tanto no despachamos turnos automáticos para organizaciones Evolution.
-    if (evolutionEnabled()) {
-      const evo = await getEvolutionConnectionSummary(organizationId);
-      if (evo) return;
-    }
+    // 076 (Fase 4 / 4.1): compuerta centralizada incluso con EVOLUTION=off;
+    // mantiene IA automática deshabilitada salvo EVOLUTION_AI_ENABLED=on y sesión connected.
+    const evoGate = await inspectEvolutionAiGate(organizationId, {
+      requireConnected: true,
+    });
+    if (!evoGate.allowed) return;
 
     const [perfil] = await getDb()
       .select({ enabled: schema.agentProfile.enabled })

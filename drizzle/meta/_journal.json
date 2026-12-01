@@ -232,6 +232,13 @@
       "when": 1795983749983,
       "tag": "0032_chunky_jackal",
       "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "7",
+      "when": 1796084297895,
+      "tag": "0033_round_hiroim",
+      "breakpoints": true
     }
   ]
 }

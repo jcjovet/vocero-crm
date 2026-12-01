@@ -1,4 +1,8 @@
 import { apiError, withAuth } from "@/lib/api";
+import {
+  extractIdempotencyKeyHeader,
+  sendErrorResponse,
+} from "@/server/http/send-error";
 import { getConversation } from "@/server/inbox/queries";
 import { SendError, sendMediaMessage } from "@/server/inbox/send";
 import { pausarIaTrasEnvioDeLaBandeja } from "@/server/inbox/pausa-manual";
@@ -7,19 +11,6 @@ import { MediaValidationError } from "@/server/whatsapp/media";
 export const dynamic = "force-dynamic";
 
 type Params = { params: Promise<{ id: string }> };
-
-const SEND_ERROR_STATUS: Record<SendError["code"], number> = {
-  sandbox_violation: 403,
-  not_connected: 409,
-  reconnect_required: 409,
-  window_closed: 409,
-  message_limit: 409,
-  text_too_long: 422,
-  meta_error: 422,
-  meta_unavailable: 503,
-  upload_failed: 502,
-  reply_unavailable: 422,
-};
 
 /**
  * 008 — Envía un adjunto de archivo por la conversación (multipart):
@@ -30,6 +21,9 @@ const SEND_ERROR_STATUS: Record<SendError["code"], number> = {
  */
 export const POST = withAuth(async (session, req: Request, ctx: Params) => {
   const { id } = await ctx.params;
+  const idem = extractIdempotencyKeyHeader(req);
+  if (!idem.ok) return idem.response;
+
   const conv = await getConversation(session.organizationId, id);
   if (!conv) return apiError(404, "not_found", "Conversación no encontrada");
 
@@ -70,6 +64,8 @@ export const POST = withAuth(async (session, req: Request, ctx: Params) => {
       caption,
       replyToMessageId,
       voz,
+      idempotencyKey: idem.key,
+      idempotencyContext: `media:${session.userId ?? "session"}`,
     });
     // 068: un adjunto mandado por una persona también pausa la IA.
     await pausarIaTrasEnvioDeLaBandeja(session.organizationId, id);
@@ -83,7 +79,7 @@ export const POST = withAuth(async (session, req: Request, ctx: Params) => {
       );
     }
     if (err instanceof SendError) {
-      return apiError(SEND_ERROR_STATUS[err.code], err.code, err.message);
+      return sendErrorResponse(err);
     }
     throw err;
   }

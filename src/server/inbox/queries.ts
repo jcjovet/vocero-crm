@@ -201,8 +201,15 @@ export async function updateConversation(
   patch: { aiEnabled?: boolean; reactivate?: boolean; markRead?: boolean }
 ) {
   const db = getDb();
-  const set: Record<string, unknown> = { updatedAt: new Date() };
+  const ahora = new Date();
+  const set: Record<string, unknown> = { updatedAt: ahora };
   if (patch.aiEnabled !== undefined) set.aiEnabled = patch.aiEnabled;
+  if (patch.aiEnabled === false && !patch.reactivate) {
+    // 076 (4.1): decisión humana explícita; asegura que una reconciliación
+    // concurrente de eco `fromMe` no revierta una pausa manual del operador.
+    set.handoffAt = sql`COALESCE(${schema.conversation.handoffAt}, ${sql.param(ahora, schema.conversation.handoffAt)})`;
+    set.handoffReason = sql`CASE WHEN ${schema.conversation.handoffReason} IS NULL OR ${schema.conversation.handoffReason} = 'manual_reply' THEN 'cliente' ELSE ${schema.conversation.handoffReason} END`;
+  }
   if (patch.reactivate) {
     set.handoffAt = null;
     set.handoffReason = null;

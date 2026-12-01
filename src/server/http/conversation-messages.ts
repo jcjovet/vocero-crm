@@ -1,5 +1,9 @@
 import { conSesion } from "@/server/http/compartido";
 import {
+  extractIdempotencyKeyHeader,
+  sendErrorResponse,
+} from "@/server/http/send-error";
+import {
   MAX_TEXT_CHARS_ANY_CHANNEL,
   TEXT_TOO_LONG_ANY_CHANNEL,
 } from "@/server/channels/capabilities";
@@ -7,6 +11,7 @@ import { z } from "zod";
 import { apiError, parseBody } from "@/lib/api";
 import { getConversation, listMessages } from "@/server/inbox/queries";
 import { serializeMessage } from "@/server/inbox/ingest";
+import { getUncertainAttemptByMessageIds } from "@/server/inbox/outbound-attempts";
 import { resolverCitas } from "@/server/inbox/quotes";
 import { reaccionesDe } from "@/server/inbox/reacciones";
 import { SendError, sendStructured, sendText } from "@/server/inbox/send";
@@ -38,6 +43,10 @@ export const GET = conSesion(async (session, req: Request, ctx: Params) => {
     session.organizationId,
     messages.map((r) => r.message.id)
   );
+  const incertidumbres = await getUncertainAttemptByMessageIds(
+    session.organizationId,
+    messages.map((r) => r.message.id)
+  );
   return Response.json({
     messages: messages.map((r) =>
       serializeMessage(
@@ -46,7 +55,8 @@ export const GET = conSesion(async (session, req: Request, ctx: Params) => {
         r.message.replyToWaMessageId
           ? citas.get(r.message.replyToWaMessageId) ?? null
           : null,
-        reacciones.get(r.message.id) ?? []
+        reacciones.get(r.message.id) ?? [],
+        incertidumbres.get(r.message.id) ?? null
       )
     ),
   });
@@ -90,58 +100,60 @@ const sendSchema = z.union([
   }),
 ]);
 
-const SEND_ERROR_STATUS: Record<SendError["code"], number> = {
-  sandbox_violation: 403,
-  not_connected: 409,
-  reconnect_required: 409,
-  window_closed: 409,
-  message_limit: 409,
-  text_too_long: 422,
-  meta_error: 422,
-  meta_unavailable: 503,
-  upload_failed: 502,
-  reply_unavailable: 422,
-};
+export function crearPostMensajes(surface: "ui" | "v1") {
+  return conSesion(async (session, req: Request, ctx: Params) => {
+    const { id } = await ctx.params;
+    const idem = extractIdempotencyKeyHeader(req);
+    if (!idem.ok) return idem.response;
 
-export const POST = conSesion(async (session, req: Request, ctx: Params) => {
-  const { id } = await ctx.params;
-  const body = await parseBody(req, sendSchema);
-  if (!body.ok) return body.response;
+    const body = await parseBody(req, sendSchema);
+    if (!body.ok) return body.response;
 
-  try {
-    const data = body.data;
-    const result =
-      "text" in data
-        ? await sendText({
-            conversationId: id,
-            organizationId: session.organizationId,
-            text: data.text,
-            replyToMessageId: data.replyToMessageId,
-          })
-        : data.type === "location"
-          ? await sendStructured({
+    const idempotencyContext = `${surface}:${session.userId ?? "session"}`;
+
+    try {
+      const data = body.data;
+      const result =
+        "text" in data
+          ? await sendText({
               conversationId: id,
               organizationId: session.organizationId,
-              kind: "location",
-              location: data.location,
+              text: data.text,
               replyToMessageId: data.replyToMessageId,
+              idempotencyKey: idem.key,
+              idempotencyContext,
             })
-          : await sendStructured({
-              conversationId: id,
-              organizationId: session.organizationId,
-              kind: "contacts",
-              contacts: data.contacts,
-              replyToMessageId: data.replyToMessageId,
-            });
-    // 068: contestó una persona (desde la Bandeja o, por la API v1, con una
-    // llave suya); la IA se hace a un lado, igual que si lo hubiera hecho
-    // desde el teléfono. Solo tras un envío que salió.
-    await pausarIaTrasEnvioDeLaBandeja(session.organizationId, id);
-    return Response.json({ messageId: result.messageId });
-  } catch (err) {
-    if (err instanceof SendError) {
-      return apiError(SEND_ERROR_STATUS[err.code], err.code, err.message);
+          : data.type === "location"
+            ? await sendStructured({
+                conversationId: id,
+                organizationId: session.organizationId,
+                kind: "location",
+                location: data.location,
+                replyToMessageId: data.replyToMessageId,
+                idempotencyKey: idem.key,
+                idempotencyContext,
+              })
+            : await sendStructured({
+                conversationId: id,
+                organizationId: session.organizationId,
+                kind: "contacts",
+                contacts: data.contacts,
+                replyToMessageId: data.replyToMessageId,
+                idempotencyKey: idem.key,
+                idempotencyContext,
+              });
+      // 068: contestó una persona (desde la Bandeja o, por la API v1, con una
+      // llave suya); la IA se hace a un lado, igual que si lo hubiera hecho
+      // desde el teléfono. Solo tras un envío que salió.
+      await pausarIaTrasEnvioDeLaBandeja(session.organizationId, id);
+      return Response.json({ messageId: result.messageId });
+    } catch (err) {
+      if (err instanceof SendError) {
+        return sendErrorResponse(err);
+      }
+      throw err;
     }
-    throw err;
-  }
-});
+  });
+}
+
+export const POST = crearPostMensajes("ui");

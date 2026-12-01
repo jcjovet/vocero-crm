@@ -1,5 +1,9 @@
 import { z } from "zod";
 import { apiError, parseBody, withAuth } from "@/lib/api";
+import {
+  extractIdempotencyKeyHeader,
+  sendErrorResponse,
+} from "@/server/http/send-error";
 import { getConversation } from "@/server/inbox/queries";
 import { ForwardImageError } from "@/server/inbox/forward-image";
 import { forwardMessage } from "@/server/inbox/forward-message";
@@ -19,19 +23,6 @@ const bodySchema = z
   })
   .strict();
 
-const SEND_ERROR_STATUS: Record<SendError["code"], number> = {
-  sandbox_violation: 403,
-  not_connected: 409,
-  reconnect_required: 409,
-  window_closed: 409,
-  message_limit: 409,
-  text_too_long: 422,
-  meta_error: 422,
-  meta_unavailable: 503,
-  upload_failed: 502,
-  reply_unavailable: 422,
-};
-
 /**
  * 059 — Reenvía a ESTA conversación cualquier mensaje del historial
  * (`{ sourceMessageId, caption? }`): el texto como texto y un adjunto como
@@ -40,6 +31,9 @@ const SEND_ERROR_STATUS: Record<SendError["code"], number> = {
  */
 export const POST = withAuth(async (session, req: Request, ctx: Params) => {
   const { id } = await ctx.params;
+  const idem = extractIdempotencyKeyHeader(req);
+  if (!idem.ok) return idem.response;
+
   const target = await getConversation(session.organizationId, id);
   if (!target) return apiError(404, "not_found", "Conversación no encontrada");
   if (target.conversation.isTest) {
@@ -53,6 +47,8 @@ export const POST = withAuth(async (session, req: Request, ctx: Params) => {
       organizationId: session.organizationId,
       conversationId: id,
       ...body.data,
+      idempotencyKey: idem.key,
+      idempotencyContext: `forward:${session.userId ?? "session"}`,
     });
     // 068: reenviar lo hace una persona: la IA se hace a un lado.
     await pausarIaTrasEnvioDeLaBandeja(session.organizationId, id);
@@ -63,7 +59,7 @@ export const POST = withAuth(async (session, req: Request, ctx: Params) => {
       return apiError(err.code === "too_large" ? 413 : 415, err.code, err.message);
     }
     if (err instanceof SendError) {
-      return apiError(SEND_ERROR_STATUS[err.code], err.code, err.message);
+      return sendErrorResponse(err);
     }
     throw err;
   }

@@ -3,8 +3,12 @@ import { z } from "zod";
 import { getDb, schema } from "@/lib/db";
 import { apiError, parseBody } from "@/lib/api";
 import { requireBotKey, resolveInstanceOrg } from "@/server/bot/auth";
-import { getCredentialsByOrg } from "@/server/whatsapp/credentials";
-import { graphRequest } from "@/lib/meta/client";
+import { inspectEvolutionAiGate } from "@/server/evolution/ai-guard";
+import {
+  createWhatsAppTransport,
+  resolveWhatsAppConnection,
+  WhatsAppProviderError,
+} from "@/server/whatsapp/provider";
 
 export const dynamic = "force-dynamic";
 
@@ -14,9 +18,8 @@ const bodySchema = z.object({ conversationId: z.string().min(1) });
  * Indicador "escribiendo…" + marcar leído el último inbound.
  * POST /api/bot/typing {conversationId}
  *
- * Best-effort por contrato: al bot JAMÁS le vale reintentar esto — si Meta
- * falla se responde 200 {ok:false} y la conversación sigue. El indicador
- * dura hasta ~25 s o hasta que llegue la respuesta real.
+ * Best-effort por contrato: al bot JAMÁS le vale reintentar esto — si falla el
+ * proveedor se responde 200 {ok:false} y la conversación sigue.
  */
 export async function POST(req: Request) {
   const denied = requireBotKey(req);
@@ -31,8 +34,16 @@ export async function POST(req: Request) {
 
   const db = getDb();
   const convs = await db
-    .select()
+    .select({
+      conversation: schema.conversation,
+      contact: {
+        phone: schema.contact.phone,
+        waUserId: schema.contact.waUserId,
+        waIdentity: schema.contact.waIdentity,
+      },
+    })
     .from(schema.conversation)
+    .innerJoin(schema.contact, eq(schema.conversation.contactId, schema.contact.id))
     .where(
       and(
         eq(schema.conversation.organizationId, organizationId),
@@ -40,16 +51,24 @@ export async function POST(req: Request) {
       )
     )
     .limit(1);
-  const conv = convs[0];
-  if (!conv) return apiError(404, "not_found", "Conversación no encontrada");
+  const conv = convs[0]?.conversation;
+  const contact = convs[0]?.contact;
+  if (!conv || !contact) return apiError(404, "not_found", "Conversación no encontrada");
   if (conv.isTest) {
     // Sandbox: jamás toca la API real (guardrail del Laboratorio).
     return Response.json({ ok: false, reason: "sandbox" });
   }
   if (!conv.aiEnabled || conv.handoffAt) {
     // Handoff/IA pausada: un humano atiende — "escribiendo…" aquí sería
-    // mentirle al cliente. Se omite sin tocar Meta.
+    // mentirle al cliente. Se omite sin tocar la plataforma.
     return Response.json({ ok: false, reason: "ai_paused" });
+  }
+
+  const aiGate = await inspectEvolutionAiGate(organizationId, {
+    requireConnected: true,
+  });
+  if (!aiGate.allowed) {
+    return Response.json({ ok: false, reason: aiGate.reason });
   }
 
   const msgs = await db
@@ -68,24 +87,36 @@ export async function POST(req: Request) {
   const wamid = msgs[0]?.waMessageId;
   if (!wamid) return Response.json({ ok: false, reason: "no_inbound" });
 
-  const creds = await getCredentialsByOrg(organizationId);
-  if (!creds) {
-    return apiError(409, "no_connection", "WhatsApp no está conectado");
+  let connection: Awaited<ReturnType<typeof resolveWhatsAppConnection>>;
+  try {
+    connection = await resolveWhatsAppConnection(organizationId);
+  } catch (err) {
+    if (err instanceof WhatsAppProviderError) {
+      if (
+        err.code === "not_connected" ||
+        err.code === "provider_disabled" ||
+        err.code === "provider_conflict" ||
+        err.code === "reconnect_required"
+      ) {
+        return apiError(409, "no_connection", err.message);
+      }
+      return Response.json({ ok: false, reason: "provider_unavailable" });
+    }
+    throw err;
   }
 
+  const transport = createWhatsAppTransport(connection);
   try {
-    await graphRequest(`${creds.phoneNumberId}/messages`, {
-      method: "POST",
-      token: creds.token,
-      body: {
-        messaging_product: "whatsapp",
-        status: "read",
-        message_id: wamid,
-        typing_indicator: { type: "text" },
-      },
-    });
+    await transport.sendTyping({ contact, inboundWaMessageId: wamid });
+    if (connection.kind === "evolution") {
+      // Meta combina read + typing en una sola llamada; Evolution los separa.
+      await transport.markRead({ contact, inboundWaMessageId: wamid }).catch(() => {});
+    }
     return Response.json({ ok: true });
   } catch {
-    return Response.json({ ok: false, reason: "meta_error" });
+    return Response.json({
+      ok: false,
+      reason: connection.kind === "evolution" ? "evolution_error" : "meta_error",
+    });
   }
 }

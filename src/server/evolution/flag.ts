@@ -23,6 +23,15 @@ export function evolutionEnabled(): boolean {
   return parseEvolutionFlag(process.env.EVOLUTION);
 }
 
+/**
+ * 076 (Fase 4) — Compuerta explícita de respuestas automáticas de IA para
+ * organizaciones Evolution. Por seguridad permanece apagada por defecto hasta
+ * validar correlación `fromMe` y contratos v2.3.7 en entorno autorizado.
+ */
+export function evolutionAutoReplyEnabled(): boolean {
+  return evolutionEnabled() && parseEvolutionFlag(process.env.EVOLUTION_AI_ENABLED);
+}
+
 /** 404 sin cuerpo: con Evolution apagado la ruta no existe en esta instancia. */
 export function evolutionDisabledResponse(): Response {
   return new Response(null, { status: 404 });

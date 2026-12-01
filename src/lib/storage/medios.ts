@@ -1,4 +1,4 @@
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { getEnv } from "@/lib/env";
 import {
@@ -9,24 +9,40 @@ import {
 } from "@/lib/storage/objetos";
 
 /**
- * 037 — Dónde viven los adjuntos, el logo y el icono: el disco de siempre
- * (`MEDIA_DIR`) o un bucket S3-compatible propio (`MEDIA_STORE=bucket`).
- * Puerto de `lib/storage/medios.ts` de la edición cloud (spec 200).
+ * 037 · 076 (4.1) — Dónde viven los adjuntos, el logo y el icono: el disco de
+ * siempre (`MEDIA_DIR`) o un bucket S3-compatible propio (`MEDIA_STORE=bucket`).
  *
- * La regla que hace esto seguro: **se escribe donde diga la bandera, pero se
- * lee SIEMPRE en los dos sitios**. La bandera se mueve en las dos direcciones
- * sin dejar nada ilegible y sin migrar los archivos viejos: los nuevos van
- * allá, los viejos siguen donde están.
- *
- * Y una diferencia con cloud (spec 037, D4): si el bucket no acepta la
- * escritura, el archivo se guarda en disco y se avisa en el log. Es un
- * conector opcional (constitución II.3): su fallo no puede perder el adjunto
- * de un cliente. La lectura en los dos sitios lo encuentra después.
+ * Seguridad de almacenamiento local:
+ * - Valida segmentos contra traversal (`.`, `..`, `/`, `\`, `\0`) y rutas absolutas.
+ * - Comprueba enlaces simbólicos con `lstat` + contención mediante `realpath`
+ *   tanto en Windows como en Linux.
+ * - Nota explícita: `realpath` + `lstat` en espacio de usuario reduce el riesgo
+ *   de escape por symlink, pero NO elimina todas las carreras TOCTOU de sistema
+ *   de archivos; por ello `MEDIA_DIR` debe permanecer en almacenamiento privado
+ *   y NO escribible por actores no confiables.
  */
 
-/** Solo `[\w.-]+` por segmento: la llave del objeto es la misma ruta relativa. */
 function comprobarSegmento(s: string): void {
-  if (!/^[\w.-]+$/.test(s)) throw new Error(`segmento de ruta inválido: ${s}`);
+  if (
+    !s ||
+    s === "." ||
+    s === ".." ||
+    s.includes("/") ||
+    s.includes("\\") ||
+    s.includes("\0") ||
+    path.isAbsolute(s) ||
+    !/^[\w.-]+$/.test(s)
+  ) {
+    throw new Error(`segmento de ruta inválido: ${s}`);
+  }
+}
+
+function isInsideRoot(rootDir: string, candidatePath: string): boolean {
+  const normRoot = process.platform === "win32" ? rootDir.toLowerCase() : rootDir;
+  const normCandidate =
+    process.platform === "win32" ? candidatePath.toLowerCase() : candidatePath;
+  const rel = path.relative(normRoot, normCandidate);
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
 }
 
 /** La llave del objeto y, a la vez, la ruta relativa que se guarda en la BD. */
@@ -36,11 +52,65 @@ export function llaveDeMedia(organizationId: string, assetId: string): string {
   return `${organizationId}/${assetId}`;
 }
 
-/** Ruta absoluta en el volumen local. */
+/** Ruta absoluta en el volumen local con validación estricta de contención. */
 export function rutaEnDisco(organizationId: string, assetId: string): string {
   comprobarSegmento(organizationId);
   comprobarSegmento(assetId);
-  return path.join(getEnv().MEDIA_DIR, organizationId, assetId);
+  const root = path.resolve(getEnv().MEDIA_DIR);
+  const resolved = path.resolve(root, organizationId, assetId);
+  if (!isInsideRoot(root, resolved)) {
+    throw new Error("Ruta fuera de MEDIA_DIR");
+  }
+  return resolved;
+}
+
+async function assertSafeLocalTarget(
+  organizationId: string,
+  assetId: string,
+  opts: { createOrgDir?: boolean } = {}
+): Promise<string> {
+  comprobarSegmento(organizationId);
+  comprobarSegmento(assetId);
+
+  const rootConfig = path.resolve(getEnv().MEDIA_DIR);
+  if (opts.createOrgDir) {
+    await mkdir(rootConfig, { recursive: true });
+  }
+  const realRoot = await realpath(rootConfig).catch(() => rootConfig);
+  const orgDir = path.join(realRoot, organizationId);
+  if (!isInsideRoot(realRoot, orgDir)) {
+    throw new Error("Directorio de organización fuera de MEDIA_DIR");
+  }
+
+  const orgStat = await lstat(orgDir).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === "ENOENT") return null;
+    throw err;
+  });
+  if (orgStat?.isSymbolicLink()) {
+    throw new Error("No se permiten enlaces simbólicos dentro de MEDIA_DIR");
+  }
+
+  if (opts.createOrgDir && !orgStat) {
+    await mkdir(orgDir, { recursive: true });
+  }
+
+  const resolvedOrgDir = await realpath(orgDir).catch(() => orgDir);
+  if (!isInsideRoot(realRoot, resolvedOrgDir)) {
+    throw new Error("Directorio resuelto fuera de MEDIA_DIR");
+  }
+
+  const target = path.join(resolvedOrgDir, assetId);
+  if (!isInsideRoot(resolvedOrgDir, target)) {
+    throw new Error("Archivo fuera del directorio de la organización");
+  }
+  const fileStat = await lstat(target).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === "ENOENT") return null;
+    throw err;
+  });
+  if (fileStat?.isSymbolicLink()) {
+    throw new Error("No se permiten archivos por enlace simbólico en MEDIA_DIR");
+  }
+  return target;
 }
 
 /** Por qué el bucket configurado no se puede usar, o `null` si sí. */
@@ -95,8 +165,9 @@ export function almacenActivo(): "disco" | "bucket" {
 let avisoSinConfig = false;
 
 async function escribirEnDisco(organizationId: string, assetId: string, buf: Buffer): Promise<void> {
-  const file = rutaEnDisco(organizationId, assetId);
-  await mkdir(path.dirname(file), { recursive: true });
+  const file = await assertSafeLocalTarget(organizationId, assetId, {
+    createOrgDir: true,
+  });
   await writeFile(file, buf);
 }
 
@@ -160,11 +231,13 @@ export async function leerMedia(organizationId: string, assetId: string): Promis
   if (cfg && almacenActivo() === "bucket") {
     const desdeBucket = await obtenerObjeto(cfg, llave).catch(() => null);
     if (desdeBucket) return desdeBucket;
-    return readFile(rutaEnDisco(organizationId, assetId));
+    const diskPath = await assertSafeLocalTarget(organizationId, assetId);
+    return readFile(diskPath);
   }
 
   try {
-    return await readFile(rutaEnDisco(organizationId, assetId));
+    const diskPath = await assertSafeLocalTarget(organizationId, assetId);
+    return await readFile(diskPath);
   } catch (err) {
     if (!cfg) throw err;
     const desdeBucket = await obtenerObjeto(cfg, llave).catch(() => null);
@@ -180,7 +253,12 @@ export async function leerMedia(organizationId: string, assetId: string): Promis
  */
 export async function borrarMedia(organizationId: string, assetId: string): Promise<void> {
   const llave = llaveDeMedia(organizationId, assetId);
-  await rm(rutaEnDisco(organizationId, assetId), { force: true }).catch(() => {});
+  const diskPath = await assertSafeLocalTarget(organizationId, assetId).catch(
+    () => null
+  );
+  if (diskPath) {
+    await rm(diskPath, { force: true }).catch(() => {});
+  }
   const cfg = configDelBucket();
   if (cfg) {
     await borrarObjeto(cfg, llave).catch((err) => {

@@ -102,6 +102,10 @@ export type MessageDto = {
   editedAt?: string | null;
   /** 074 — Lo que decía antes de la primera edición. */
   originalText?: string | null;
+  /** 076 (4.1) — Envío incierto sin confirmación definitiva (preparado para UI Fase 5). */
+  deliveryUncertainty?: boolean;
+  attemptId?: string | null;
+  deliveryHint?: string | null;
   createdAt: string;
 };
 

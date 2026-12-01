@@ -1,6 +1,7 @@
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
@@ -368,14 +369,33 @@ afterAll(async () => {
 });
 
 describe("A. Migraciones reales y esquema de evolution_credentials", () => {
-  it("verifica migraciones aplicadas (incluida 0032_chunky_jackal) e idempotencia al re-ejecutar migrate()", async () => {
+  it("verifica migraciones aplicadas según drizzle/meta/_journal.json (incluidas 0032 y 0033) e idempotencia al re-ejecutar migrate()", async () => {
     const sqlClient = adminSql!;
+    const journalPath = path.resolve(process.cwd(), "drizzle", "meta", "_journal.json");
+    const journal = JSON.parse(readFileSync(journalPath, "utf8")) as {
+      entries: Array<{ idx: number; tag: string; when: number }>;
+    };
+    expect(journal.entries.length).toBeGreaterThanOrEqual(34);
+    expect(journal.entries.some((e) => e.tag === "0032_chunky_jackal")).toBe(true);
+    expect(journal.entries.some((e) => e.tag === "0033_round_hiroim")).toBe(true);
+
+    const expectedTimestamps = journal.entries.map((e) => String(e.when));
+    const expectedLatest = expectedTimestamps[expectedTimestamps.length - 1];
+
+    const appliedRows = await sqlClient<Array<{ created_at: string }>>`
+      SELECT created_at::text AS created_at
+      FROM "drizzle"."__drizzle_migrations"
+      ORDER BY created_at ASC
+    `;
+    expect(appliedRows).toHaveLength(journal.entries.length);
+    expect(appliedRows.map((r) => r.created_at)).toEqual(expectedTimestamps);
+
     const before = await sqlClient<Array<{ cnt: number; max_created: string }>>`
       SELECT count(*)::int AS cnt, max(created_at)::text AS max_created
       FROM "drizzle"."__drizzle_migrations"
     `;
-    expect(before[0]?.cnt).toBeGreaterThanOrEqual(33);
-    expect(before[0]?.max_created).toBe("1795983749983");
+    expect(before[0]?.cnt).toBe(journal.entries.length);
+    expect(before[0]?.max_created).toBe(expectedLatest);
 
     // Re-ejecutar el migrador oficial debe ser completamente idempotente.
     await migrate(drizzle(sqlClient), {
@@ -387,7 +407,7 @@ describe("A. Migraciones reales y esquema de evolution_credentials", () => {
       FROM "drizzle"."__drizzle_migrations"
     `;
     expect(after[0]?.cnt).toBe(before[0]?.cnt);
-    expect(after[0]?.max_created).toBe("1795983749983");
+    expect(after[0]?.max_created).toBe(expectedLatest);
   });
 
   it("confirma estructura efectiva: columnas NOT NULL, defaults, PK, FK CASCADE e índices únicos", async () => {

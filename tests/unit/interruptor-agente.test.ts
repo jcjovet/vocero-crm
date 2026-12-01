@@ -20,11 +20,18 @@ const updates = vi.hoisted(() => [] as unknown[]);
 vi.mock("@/lib/db", async (importOriginal) => {
   const real = await importOriginal<typeof import("@/lib/db")>();
   const consulta = () => {
+    let omitir = false;
     const q = {
-      from: () => q,
+      from: (table: unknown) => {
+        if (table === real.schema.evolutionCredentials) {
+          omitir = true;
+        }
+        return q;
+      },
       where: () => q,
       limit: () => q,
-      then: (ok: (v: unknown[]) => unknown) => Promise.resolve(cola.shift() ?? []).then(ok),
+      then: (ok: (v: unknown[]) => unknown) =>
+        Promise.resolve(omitir ? [] : (cola.shift() ?? [])).then(ok),
     };
     return q;
   };

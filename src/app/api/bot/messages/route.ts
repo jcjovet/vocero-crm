@@ -8,6 +8,14 @@ import {
   pideCallarSiSuperado,
 } from "@/server/bot/respuesta";
 import { despachoDe, despachoSuperado } from "@/server/dispatch/outbox";
+import {
+  assertEvolutionAiAllowed,
+  EvolutionAiDisabledError,
+} from "@/server/evolution/ai-guard";
+import {
+  extractIdempotencyKeyHeader,
+  sendErrorResponse,
+} from "@/server/http/send-error";
 import { SendError, sendText } from "@/server/inbox/send";
 import { guardarRespuestaDePrueba } from "@/server/lab/sandbox";
 
@@ -37,8 +45,13 @@ export async function POST(req: Request) {
     return apiError(409, "no_org", "La instancia aún no tiene organización");
   }
 
+  const idem = extractIdempotencyKeyHeader(req);
+  if (!idem.ok) return idem.response;
+
   const body = await parseBody(req, cuerpoRespuesta);
   if (!body.ok) return body.response;
+
+  const idempotencyKey = idem.key ?? body.data.idempotencyKey;
 
   // Gate de handoff: el bot JAMÁS habla sobre una conversación pausada. Se
   // relee aquí porque entre que el bot pidió el contexto y armó su respuesta
@@ -91,8 +104,11 @@ export async function POST(req: Request) {
     }
   }
 
+  const aiPaused = (msg = "La IA está en pausa en esta conversación") =>
+    apiError(409, "ai_paused", msg);
+
   if (!conv.aiEnabled || conv.handoffAt) {
-    return apiError(409, "ai_paused", "La IA está en pausa en esta conversación");
+    return aiPaused();
   }
   if (conv.isTest) {
     const guardada = await guardarRespuestaDePrueba({
@@ -104,15 +120,32 @@ export async function POST(req: Request) {
   }
 
   try {
+    await assertEvolutionAiAllowed(organizationId, { requireConnected: true });
     const result = await sendText({
       conversationId: body.data.conversationId,
       organizationId,
       text: body.data.text,
       aiGenerated: true,
+      idempotencyKey,
+      idempotencyContext: "bot",
+      dispatchId: body.data.dispatchId ?? null,
     });
     return Response.json({ messageId: result.messageId });
   } catch (err) {
+    if (err instanceof EvolutionAiDisabledError) {
+      return aiPaused(err.message);
+    }
     if (err instanceof SendError) {
+      if (err.code === "evolution_ai_disabled") {
+        return aiPaused(err.message);
+      }
+      if (
+        err.code === "uncertain_outcome" ||
+        err.code === "idempotency_conflict" ||
+        err.code === "attempt_in_progress"
+      ) {
+        return sendErrorResponse(err);
+      }
       if (err.code === "window_closed") {
         return apiError(409, "window_closed", err.message);
       }

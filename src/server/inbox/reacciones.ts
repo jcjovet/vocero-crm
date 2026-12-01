@@ -2,8 +2,7 @@ import { and, eq, inArray } from "drizzle-orm";
 import { getDb, schema } from "@/lib/db";
 import { newId } from "@/lib/db/ids";
 import { scoped } from "@/lib/db/tenant";
-import { MetaApiError, normalizeMx, normalizeRecipient } from "@/lib/meta/client";
-import { destinatarioMeta } from "@/lib/meta/destinatario";
+import { MetaApiError, normalizeMx } from "@/lib/meta/client";
 import type { Channel } from "@/lib/channels";
 import {
   canalReacciona,
@@ -14,12 +13,17 @@ import {
 } from "@/lib/reacciones";
 import { publish } from "@/server/events/bus";
 import { isChannelEnabled } from "@/server/channels/enabled";
-import { resolveIdentity, type ResolvedIdentity, FB_PREFIX, IG_PREFIX } from "@/server/inbox/identity";
+import { EvolutionApiError } from "@/server/evolution/client";
+import { FB_PREFIX, IG_PREFIX, resolveIdentity, type ResolvedIdentity } from "@/server/inbox/identity";
 import { MissingTargetMessageError } from "@/server/inbox/status";
 import type { WebhookMessage, WebhookValue } from "@/server/inbox/webhook";
 import { replyWindow } from "@/server/inbox/window";
-import { callGraphSend, SendError } from "@/server/inbox/send";
-import { getCredentialsByOrg } from "@/server/whatsapp/credentials";
+import { SendError } from "@/server/inbox/send";
+import {
+  createWhatsAppTransport,
+  resolveWhatsAppConnection,
+  WhatsAppProviderError,
+} from "@/server/whatsapp/provider";
 import {
   getInstagramCredentialsByOrg,
   markInstagramReconnectRequired,
@@ -299,8 +303,14 @@ export async function registrarReaccionZernio(
 
 /**
  * El equipo reacciona (o quita su reacción con emoji "") desde la bandeja.
- * Primero la plataforma; si la acepta, se guarda. Devuelve las reacciones
- * del mensaje ya actualizadas.
+ *
+ * Política de mutación (076 Fase 4.1):
+ * - A diferencia de `sendText` / `sendMediaMessage`, reaccionar, marcar como leído
+ *   o enviar presencia (`typing`) NO crean mensajes nuevos ni generan filas en
+ *   `whatsapp_outbound_attempts`: mutan estado sobre un `waMessageId` existente.
+ * - `sendReaction` es idempotente por objetivo (`(messageId, emoji)`) y jamás se
+ *   reintenta automáticamente; `message_reaction` en PostgreSQL solo se escribe
+ *   si la plataforma aceptó la operación.
  */
 export async function reaccionar(input: {
   organizationId: string;
@@ -339,37 +349,39 @@ export async function reaccionar(input: {
   if (!esReaccionable(message)) {
     throw new ReaccionError("reaction_unavailable", "A este mensaje no se le puede reaccionar");
   }
-  if (!replyWindow(conversation.channel, conversation.lastInboundAt).standardOpen) {
-    throw new ReaccionError("window_closed", MOTIVO_VENTANA_CERRADA);
-  }
 
   const objetivo = message.waMessageId!;
   if (conversation.channel === "whatsapp") {
-    const credentials = await getCredentialsByOrg(input.organizationId);
-    if (!credentials) throw new ReaccionError("not_connected", "No hay número de WhatsApp conectado");
-    if (credentials.status === "reconnect_required") {
-      throw new ReaccionError(
-        "reconnect_required",
-        "El token de WhatsApp expiró: reconecta el número en Configuración"
-      );
-    }
-    const destinatario = destinatarioMeta(
-      contact.phone ? normalizeRecipient(contact.phone) : null,
-      contact.waUserId
-    );
-    if (!destinatario) {
-      throw new ReaccionError(
-        "meta_error",
-        "El contacto no tiene teléfono ni identidad de WhatsApp utilizable"
-      );
-    }
+    let connection: Awaited<ReturnType<typeof resolveWhatsAppConnection>>;
     try {
-      await callGraphSend(credentials, {
-        messaging_product: "whatsapp",
-        recipient_type: "individual",
-        ...destinatario,
-        type: "reaction",
-        reaction: { message_id: objetivo, emoji: input.emoji },
+      connection = await resolveWhatsAppConnection(input.organizationId);
+    } catch (err) {
+      if (err instanceof WhatsAppProviderError) {
+        if (err.code === "reconnect_required") {
+          throw new ReaccionError("reconnect_required", err.message);
+        }
+        if (err.code === "unavailable") {
+          throw new ReaccionError("meta_unavailable", err.message);
+        }
+        throw new ReaccionError("not_connected", err.message);
+      }
+      throw err;
+    }
+
+    if (
+      connection.kind === "meta" &&
+      !replyWindow(conversation.channel, conversation.lastInboundAt).standardOpen
+    ) {
+      throw new ReaccionError("window_closed", MOTIVO_VENTANA_CERRADA);
+    }
+
+    const transport = createWhatsAppTransport(connection);
+    try {
+      await transport.sendReaction({
+        contact,
+        targetWaMessageId: objetivo,
+        targetDirection: message.direction === "out" ? "out" : "in",
+        emoji: input.emoji,
       });
     } catch (err) {
       if (err instanceof SendError) {
@@ -380,9 +392,24 @@ export async function reaccionar(input: {
           err.message
         );
       }
+      if (err instanceof WhatsAppProviderError) {
+        throw new ReaccionError(
+          err.code === "unsupported_capability" ? "reaction_unavailable" : "meta_error",
+          err.message
+        );
+      }
+      if (err instanceof EvolutionApiError) {
+        throw new ReaccionError(
+          err.status === 0 || err.status >= 500 ? "meta_unavailable" : "meta_error",
+          err.message
+        );
+      }
       throw err;
     }
   } else {
+    if (!replyWindow(conversation.channel, conversation.lastInboundAt).standardOpen) {
+      throw new ReaccionError("window_closed", MOTIVO_VENTANA_CERRADA);
+    }
     const channel = conversation.channel as "instagram" | "messenger";
     const etiqueta = channel === "instagram" ? "Instagram" : "Messenger";
     if (!isChannelEnabled(channel)) {

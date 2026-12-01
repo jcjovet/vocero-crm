@@ -52,6 +52,7 @@ const prefixes = {
   messageReaction: "rx",
   // 076 — proveedor Evolution API
   evolutionCredentials: "ecred",
+  whatsappOutboundAttempt: "woa",
 } as const;
 
 export type IdKind = keyof typeof prefixes;
