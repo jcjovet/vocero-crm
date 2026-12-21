@@ -10,17 +10,24 @@ import {
   TemplateError,
   templateErrorStatus,
 } from "@/server/whatsapp/templates";
+import { resolveCapabilitiesForOrgChannel } from "@/server/whatsapp/provider";
 
 export const dynamic = "force-dynamic";
 
 export const GET = withAuth(async (session) => {
   const db = getDb();
-  const templates = await db
-    .select()
-    .from(schema.template)
-    .where(scoped(schema.template.organizationId, session.organizationId))
-    .orderBy(desc(schema.template.createdAt));
-  return Response.json({ templates: templates.map(serializeTemplate) });
+  const [templates, caps] = await Promise.all([
+    db
+      .select()
+      .from(schema.template)
+      .where(scoped(schema.template.organizationId, session.organizationId))
+      .orderBy(desc(schema.template.createdAt)),
+    resolveCapabilitiesForOrgChannel(session.organizationId, "whatsapp"),
+  ]);
+  return Response.json({
+    templates: templates.map(serializeTemplate),
+    templatesSupported: caps.templatesSupported,
+  });
 });
 
 const createSchema = z.object({

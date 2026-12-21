@@ -1,4 +1,4 @@
-﻿"use client";
+"use client";
 
 import { atajoBandeja } from "@/lib/atajos";
 import { hayDialogoAbierto } from "@/components/atajos-globales";
@@ -11,15 +11,24 @@ import {
   type ReactNode,
 } from "react";
 import {
+  AlertTriangle,
   Clock3,
   FileText,
   Lock,
   Mic,
   Paperclip,
+  RefreshCw,
   Send,
   X,
 } from "lucide-react";
 import type { ConversationDto, MessageDto, TemplateDto } from "@/lib/types";
+import { formatWindowFooterLabel } from "@/lib/evolution-ui";
+import {
+  parseSendFailure,
+  resolveIntentIdempotencyKey,
+  type SendFailureDetails,
+  type SendIntentState,
+} from "@/lib/send-idempotency";
 import { cn } from "@/lib/utils";
 import { CHANNEL_LABEL } from "@/lib/channels";
 import {
@@ -60,7 +69,11 @@ export function Composer({
    */
   draft?: { text: string; nonce: number } | null;
   conversation: ConversationDto;
-  onSend: (text: string, replyTo: MessageDto | null) => Promise<string | null>;
+  onSend: (
+    text: string,
+    replyTo: MessageDto | null,
+    idempotencyKey?: string
+  ) => Promise<string | SendFailureDetails | null>;
   onSent: () => void;
   /** 039: el mensaje al que se está respondiendo citando, si hay. */
   replyTo?: MessageDto | null;
@@ -78,6 +91,7 @@ export function Composer({
   const [text, setText] = useState(() => leerBorrador("responder", conversation.id));
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [uncertainNotice, setUncertainNotice] = useState<string | null>(null);
   const [templates, setTemplates] = useState<TemplateDto[]>([]);
   const [file, setFile] = useState<File | null>(null);
   const [filePreview, setFilePreview] = useState<string | null>(null);
@@ -85,6 +99,14 @@ export function Composer({
   const fileRef = useRef<HTMLInputElement>(null);
   // 042 — `sending` tarda un render en verse; esto corta el doble envío ya.
   const mediaSending = useRef(false);
+  const textIntentRef = useRef<SendIntentState | null>(null);
+  const textSending = useRef(false);
+  const uncertainRef = useRef(false);
+  const evolutionText = conversation.channel === "whatsapp" && conversation.composer.windowless === true;
+  const replyNow = useRef(replyTo);
+  replyNow.current = replyTo;
+  const mediaIntentRef = useRef<SendIntentState | null>(null);
+  const voiceIntentRef = useRef<SendIntentState | null>(null);
   // 041 — Dónde dejar el cursor cuando el texto con el emoji ya se pintó.
   const emojiCaret = useRef<number | null>(null);
   // 043 — Entrar y salir de los hijos dispara dragenter/dragleave en cascada:
@@ -128,19 +150,31 @@ export function Composer({
   // Hay caja de texto libre (ventana normal, o la humana de Instagram/Messenger).
   const textoLibre = conversation.windowOpen || Boolean(conversation.humanWindow?.open);
 
+  const templatesEnabled =
+    conversation.channel === "whatsapp" && conversation.composer.templatesSupported !== false;
+
   useEffect(() => {
+    if (!templatesEnabled) {
+      setTemplates([]);
+      return;
+    }
     let cancelled = false;
     fetch("/api/templates")
       .then((r) => (r.ok ? r.json() : { templates: [] }))
-      .then((d: { templates?: TemplateDto[] }) => {
-        if (!cancelled)
-          setTemplates((d.templates ?? []).filter((t) => t.status === "approved"));
+      .then((d: { templates?: TemplateDto[]; templatesSupported?: boolean }) => {
+        if (!cancelled) {
+          setTemplates(
+            d.templatesSupported === false
+              ? []
+              : (d.templates ?? []).filter((t) => t.status === "approved")
+          );
+        }
       })
       .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [templatesEnabled]);
 
   // 039: al elegir «Responder» se escribe ya, sin buscar el campo.
   useEffect(() => {
@@ -375,21 +409,44 @@ export function Composer({
     );
   }
 
-  async function apiSend(path: string, init: RequestInit): Promise<string | null> {
+  async function apiSend(path: string, init: RequestInit): Promise<SendFailureDetails | null> {
     try {
       const res = await fetch(path, init);
       if (res.ok) return null;
-      // apiError responde `{ error: { code, message } }`.
-      const data = (await res.json().catch(() => null)) as {
-        error?: { message?: string };
-      } | null;
-      return data?.error?.message ?? `Error ${res.status}`;
+      const data = await res.json().catch(() => null);
+      return parseSendFailure(res.status, data);
     } catch {
-      return "No se pudo conectar con el servidor. Lo que ibas a mandar sigue aquí para reintentar.";
+      return {
+        code: "network_error",
+        message:
+          "No se pudo conectar con el servidor. Lo que ibas a mandar sigue aquí para reintentar.",
+        uncertain: false,
+        retryable: true,
+        attemptId: null,
+        messageId: null,
+      };
     }
   }
 
+  function normalizeSendOutcome(
+    outcome: string | SendFailureDetails | null
+  ): SendFailureDetails | null {
+    if (!outcome) return null;
+    if (typeof outcome === "string") {
+      return {
+        code: null,
+        message: outcome,
+        uncertain: false,
+        retryable: true,
+        attemptId: null,
+        messageId: null,
+      };
+    }
+    return outcome;
+  }
+
   async function submit() {
+    if (uncertainRef.current || textSending.current || conversation.composer.sendBlockedReason) return;
     setError(null);
 
     if (file) {
@@ -400,21 +457,43 @@ export function Composer({
       dragDepth.current = 0;
       setDragging(false);
       setSending(true);
+      const caption = text.trim();
+      const sig = `media:${conversation.id}:${replyTo?.id ?? ""}:${file.name}:${file.size}:${file.lastModified}:${caption}`;
+      const intent = resolveIntentIdempotencyKey(mediaIntentRef.current, sig, "med");
+      mediaIntentRef.current = intent;
+
       const form = new FormData();
       form.set("file", file);
-      const caption = text.trim();
       if (caption) form.set("caption", caption);
       if (replyTo) form.set("replyToMessageId", replyTo.id);
-      const err = await apiSend(
+      const failure = await apiSend(
         `/api/conversations/${conversation.id}/messages/media`,
-        { method: "POST", body: form }
+        {
+          method: "POST",
+          headers: { "Idempotency-Key": intent.key },
+          body: form,
+        }
       );
       setSending(false);
       mediaSending.current = false;
-      if (err) {
-        setError(err);
+      if (failure) {
+        if (failure.uncertain) {
+          mediaIntentRef.current = {
+            ...intent,
+            uncertain: true,
+            attemptId: failure.attemptId,
+            messageId: failure.messageId,
+          };
+          uncertainRef.current = true;
+          setUncertainNotice(failure.message);
+          onSent();
+          return;
+        }
+        if (!failure.retryable) mediaIntentRef.current = null;
+        setError(failure.message);
         return;
       }
+      mediaIntentRef.current = null;
       pickFile(null);
       setText("");
       if (taRef.current) taRef.current.style.height = "auto";
@@ -424,22 +503,60 @@ export function Composer({
     }
 
     const value = text.trim();
-    if (!value) return;
-    // Aquí NO se espera al servidor. Enviar tarda ~1.5 s (el viaje a Meta) y
-    // durante ese rato el renglón siguiente se escribía encima del anterior y
-    // salía todo como un solo mensaje. El campo se limpia ya; la burbuja
-    // "enviando" del hilo es la que informa el estado real.
+    if (!value || mediaSending.current) return;
+    const cita = replyTo;
+    const sig = JSON.stringify(["text", conversation.id, cita?.id ?? null, value]);
+
+    if (evolutionText) {
+      // Un solo envío Evolution desde este compositor. Mantener el borrador
+      // intacto mientras viaja; un error no puede mezclarlo con otro mensaje.
+      const intent = resolveIntentIdempotencyKey(textIntentRef.current, sig, "msg");
+      textIntentRef.current = intent;
+      textSending.current = true;
+      setSending(true);
+      try {
+        const failure = normalizeSendOutcome(await onSend(value, cita, intent.key));
+        if (failure) {
+          if (failure.uncertain) {
+            textIntentRef.current = { ...intent, uncertain: true,
+              attemptId: failure.attemptId, messageId: failure.messageId };
+            uncertainRef.current = true;
+            setUncertainNotice(failure.message);
+          } else {
+            if (!failure.retryable) textIntentRef.current = null;
+            setError(failure.message);
+          }
+          return;
+        }
+        textIntentRef.current = null;
+        setText((actual) => actual === text ? "" : actual);
+        if (replyNow.current?.id === cita?.id) onReplyChange?.(null);
+        if (taRef.current) taRef.current.style.height = "auto";
+      } catch {
+        // El servidor pudo aceptar el mensaje. Conservar clave y contenido.
+        setError("No se pudo confirmar el resultado. Verifica WhatsApp antes de reintentar el mismo mensaje.");
+      } finally {
+        textSending.current = false;
+        setSending(false);
+      }
+      return;
+    }
+
+    // Meta y otros canales conservan su composición rápida y cola original.
+    // Cada acción tiene su propia clave, sin referencia compartida.
+    const intent = resolveIntentIdempotencyKey(null, sig, "msg");
     setText("");
     if (taRef.current) taRef.current.style.height = "auto";
-    const cita = replyTo;
     onReplyChange?.(null);
-    const err = await onSend(value, cita);
-    if (err) {
-      setError(err);
-      // 039: la cita vuelve con el texto.
+    const failure = normalizeSendOutcome(await onSend(value, cita, intent.key));
+    if (failure) {
+      if (failure.uncertain) {
+        uncertainRef.current = true;
+        setUncertainNotice(failure.message);
+        return;
+      }
+      setError(failure.message);
       if (cita) onReplyChange?.(cita);
-      // Lo que no salió vuelve al campo. Si ya empezaste a escribir otra cosa
-      // se antepone en vez de pisarte: nada se pierde en silencio.
       setText((actual) => (actual ? `${value}\n${actual}` : value));
       taRef.current?.focus();
       setTimeout(autogrow, 0);
@@ -448,21 +565,45 @@ export function Composer({
 
   /** 044 — La nota grabada sale por el mismo envío de adjuntos, marcada como voz. */
   async function enviarNota(nota: NotaGrabada): Promise<string | null> {
-    if (mediaSending.current) return "Ya se está enviando un adjunto.";
+    if (mediaSending.current || textSending.current) return "Ya hay un envío en curso.";
+    if (conversation.composer.sendBlockedReason) return conversation.composer.sendBlockedReason;
+    if (uncertainRef.current) return uncertainNotice ?? "Verifica el envío anterior antes de continuar.";
     mediaSending.current = true;
     setSending(true);
     setError(null);
+    const sig = `voice:${conversation.id}:${replyTo?.id ?? ""}:${nota.archivo.size}:${nota.archivo.lastModified}`;
+    const intent = resolveIntentIdempotencyKey(voiceIntentRef.current, sig, "voz");
+    voiceIntentRef.current = intent;
+
     const form = new FormData();
     form.set("file", nota.archivo);
     form.set("voice", "1");
     if (replyTo) form.set("replyToMessageId", replyTo.id);
-    const err = await apiSend(`/api/conversations/${conversation.id}/messages/media`, {
+    const failure = await apiSend(`/api/conversations/${conversation.id}/messages/media`, {
       method: "POST",
+      headers: { "Idempotency-Key": intent.key },
       body: form,
     });
     setSending(false);
     mediaSending.current = false;
-    if (err) return err;
+    if (failure) {
+      if (failure.uncertain) {
+        voiceIntentRef.current = {
+          ...intent,
+          uncertain: true,
+          attemptId: failure.attemptId,
+          messageId: failure.messageId,
+        };
+        uncertainRef.current = true;
+        setUncertainNotice(failure.message);
+        setGrabando(false);
+        onSent();
+        return null;
+      }
+      if (!failure.retryable) voiceIntentRef.current = null;
+      return failure.message;
+    }
+    voiceIntentRef.current = null;
     setGrabando(false);
     onReplyChange?.(null);
     onSent();
@@ -571,6 +712,17 @@ export function Composer({
     );
   }
 
+  if (conversation.composer.sendBlockedReason) {
+    return withDropZone(
+      <div className="px-[18px] pb-3.5 pt-2">
+        {pestanas}
+        <p role="alert" className="rounded-md border border-warning-soft bg-warning-tint p-3 text-sm text-warning-text">
+          {conversation.composer.sendBlockedReason}
+        </p>
+      </div>, true
+    );
+  }
+
   if (!conversation.windowOpen && conversation.channel === "tiktok") {
     return withDropZone(
       <div className="px-[18px] py-3.5">
@@ -667,7 +819,7 @@ export function Composer({
           </p>
         </div>
       )}
-      {templates.length > 0 && !file && (
+      {templatesEnabled && templates.length > 0 && !file && (
         <div className="mb-2.5 flex flex-wrap gap-1.5">
           {templates.slice(0, 4).map((t) => (
             <button
@@ -737,6 +889,44 @@ export function Composer({
         </div>
       )}
 
+      {uncertainNotice && (
+        <div
+          role="alert"
+          data-testid="composer-uncertain-alert"
+          className="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-md border border-warning-soft bg-warning-tint px-3 py-2 text-xs text-warning-text"
+        >
+          <span className="flex items-start gap-1.5">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>{uncertainNotice}</span>
+          </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => onSent()}
+              className="inline-flex items-center gap-1 rounded border border-warning-soft bg-background px-2 py-1 text-[11px] font-medium text-foreground hover:bg-subtle"
+            >
+              <RefreshCw className="h-3 w-3" />
+              Verificar estado
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                // Retener la clave exacta si se vuelve a intentar el mismo
+                // contenido. Liberar solo el bloqueo visual tras revisión.
+                if (textIntentRef.current) textIntentRef.current = { ...textIntentRef.current, uncertain: false };
+                if (mediaIntentRef.current) mediaIntentRef.current = { ...mediaIntentRef.current, uncertain: false };
+                if (voiceIntentRef.current) voiceIntentRef.current = { ...voiceIntentRef.current, uncertain: false };
+                uncertainRef.current = false;
+                setUncertainNotice(null);
+              }}
+              className="rounded px-2 py-1 text-[11px] font-medium hover:bg-warning-soft"
+            >
+              Ya lo verifiqué
+            </button>
+          </div>
+        </div>
+      )}
+
       {grabando ? (
         <VoiceRecorder
           onSend={enviarNota}
@@ -789,6 +979,7 @@ export function Composer({
         )}
         <textarea
           ref={taRef}
+          readOnly={evolutionText && sending}
           placeholder={file ? "Pie del adjunto (opcional)…" : "Escribe una respuesta…"}
           value={text}
           rows={1}
@@ -863,11 +1054,11 @@ export function Composer({
         ) : (
           <button
             onClick={() => void submit()}
-            disabled={sending || !canSubmit}
+            disabled={sending || !canSubmit || Boolean(uncertainNotice)}
             aria-label="Enviar"
             className={cn(
               "flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-enviar text-enviar-texto shadow-sm transition-[opacity,transform] hover:scale-105 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-              (sending || !canSubmit) && "opacity-40"
+              (sending || !canSubmit || Boolean(uncertainNotice)) && "opacity-40"
             )}
           >
             <Send className="h-[18px] w-[18px]" strokeWidth={1.8} />
@@ -884,9 +1075,14 @@ export function Composer({
           <span />
         )}
         <p className="font-mono text-[10.5px] tracking-[0.04em] text-text-3">
-          {soloPersona
-            ? `Ventana humana · quedan ${formatRemainingLong(human!.remainingMs)}`
-            : `Ventana abierta · quedan ${formatRemaining(conversation.windowRemainingMs)}`}
+          {formatWindowFooterLabel({
+            windowOpen: conversation.windowOpen,
+            windowRemainingMs: conversation.windowRemainingMs,
+            windowless: conversation.composer.windowless,
+            humanOpen: Boolean(human?.open),
+            humanRemainingText: human ? formatRemainingLong(human.remainingMs) : "",
+            windowRemainingText: formatRemaining(conversation.windowRemainingMs),
+          })}
         </p>
       </div>
     </div>

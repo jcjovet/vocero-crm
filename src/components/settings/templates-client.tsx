@@ -102,18 +102,25 @@ function normalizeName(value: string): string {
 
 export function TemplatesClient() {
   const [templates, setTemplates] = useState<TemplateDto[] | null>(null);
+  const [templatesSupported, setTemplatesSupported] = useState<boolean>(true);
   const [syncing, setSyncing] = useState(false);
   const [syncMsg, setSyncMsg] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
 
-  const refetch = useCallback(async () => {
+  const refetch = useCallback(async (): Promise<boolean> => {
     const res = await fetch("/api/templates").catch(() => null);
     if (!res?.ok) {
       setTemplates((current) => current ?? []);
-      return;
+      return true;
     }
-    const data = (await res.json()) as { templates: TemplateDto[] };
+    const data = (await res.json()) as {
+      templates: TemplateDto[];
+      templatesSupported?: boolean;
+    };
+    const supported = data.templatesSupported !== false;
+    setTemplatesSupported(supported);
     setTemplates(data.templates);
+    return supported;
   }, []);
 
   /**
@@ -154,38 +161,64 @@ export function TemplatesClient() {
   );
 
   useEffect(() => {
-    void refetch().then(() => sync({ silent: true }));
+    void refetch().then((supported) => {
+      if (supported) void sync({ silent: true });
+    });
   }, [refetch, sync]);
 
   const empty = templates !== null && templates.length === 0;
 
   return (
     <div className="max-w-3xl space-y-6">
-      <HowItWorks defaultOpen={empty} />
+      {!templatesSupported && (
+        <div
+          role="status"
+          className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-info-soft bg-info-tint p-4 text-sm text-info-text"
+        >
+          <div className="min-w-[14rem] flex-1">
+            <p className="font-medium">
+              Las plantillas aprobadas solo aplican a WhatsApp Cloud API de Meta.
+            </p>
+            <p className="opacity-90">
+              Tu organización usa actualmente Evolution API: puedes escribir texto libre en cualquier
+              momento sin aprobación previa ni límite de 24 horas.
+            </p>
+          </div>
+          <Link href="/settings/whatsapp">
+            <Button variant="outline" size="sm">
+              Ver conexión WhatsApp
+            </Button>
+          </Link>
+        </div>
+      )}
+
+      {templatesSupported && <HowItWorks defaultOpen={empty} />}
 
       <section className="space-y-3" aria-labelledby="tpl-list-title">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h3 id="tpl-list-title" className="text-base font-semibold">
             Tus plantillas
           </h3>
-          <div className="flex items-center gap-2">
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={syncing}
-              onClick={() => void sync()}
-              title="Consulta a Meta el estado de revisión"
-            >
-              <RefreshCw className={`h-4 w-4 ${syncing ? "animate-spin" : ""}`} />
-              Actualizar estado
-            </Button>
-            {!creating && (
-              <Button size="sm" onClick={() => setCreating(true)}>
-                <Plus className="h-4 w-4" />
-                Nueva plantilla
+          {templatesSupported && (
+            <div className="flex items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={syncing}
+                onClick={() => void sync()}
+                title="Consulta a Meta el estado de revisión"
+              >
+                <RefreshCw className={`h-4 w-4 ${syncing ? "animate-spin" : ""}`} />
+                Actualizar estado
               </Button>
-            )}
-          </div>
+              {!creating && (
+                <Button size="sm" onClick={() => setCreating(true)}>
+                  <Plus className="h-4 w-4" />
+                  Nueva plantilla
+                </Button>
+              )}
+            </div>
+          )}
         </div>
         {syncMsg && <p className="text-xs text-muted-foreground">{syncMsg}</p>}
 

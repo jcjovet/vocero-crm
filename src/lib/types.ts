@@ -25,10 +25,19 @@ export type ConversationDto = {
    */
   humanWindow: { open: boolean; remainingMs: number } | null;
   /**
-   * 028 — Lo que el compositor puede ofrecer en este canal: adjuntos, y
-   * ubicación o contacto. El servidor rechaza lo demás igual.
+   * 028 · 076 (Fase 5) — Lo que el compositor puede ofrecer en este canal:
+   * adjuntos, ubicación/contacto, cita, soporte de plantillas y sesión sin
+   * ventana de 24 h. El servidor rechaza lo demás igual.
    */
-  composer: { media: boolean; structured: boolean; quoteReply: boolean };
+  composer: {
+    media: boolean;
+    structured: boolean;
+    quoteReply: boolean;
+    templatesSupported?: boolean;
+    windowless?: boolean;
+    /** Bloqueo operativo de Evolution; el historial permanece accesible. */
+    sendBlockedReason?: string;
+  };
   preview: string | null;
   /** 018: el anuncio que abrió la conversación, para la marca de la lista. */
   anuncio: {

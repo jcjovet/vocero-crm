@@ -2,7 +2,12 @@ import { and, desc, eq, gt, sql } from "drizzle-orm";
 import { getDb, schema } from "@/lib/db";
 import { scoped } from "@/lib/db/tenant";
 import { isWindowOpen, replyWindow, windowRemainingMs } from "@/server/inbox/window";
-import { capabilitiesFor, windowMsFor } from "@/server/channels/capabilities";
+import {
+  capabilitiesForConnection,
+  windowMsForConnection,
+  type WhatsAppProviderKind,
+} from "@/server/channels/capabilities";
+import { whatsappUiConnection } from "@/server/evolution/connection-ui";
 import type { ConversationDto } from "@/lib/types";
 
 /**
@@ -62,29 +67,34 @@ export async function listConversations(
     limit 1
   )`;
 
-  const rows = await db
-    .select({
-      conversation: schema.conversation,
-      contact: schema.contact,
-      preview: previewSql,
-      stageName: stageSql,
-      anuncio: anuncioDeLista,
-    })
-    .from(schema.conversation)
-    .innerJoin(
-      schema.contact,
-      eq(schema.conversation.contactId, schema.contact.id)
-    )
-    .leftJoin(schema.adAttribution, anuncioDeLaConversacion)
-    .where(
-      scoped(
-        schema.conversation.organizationId,
-        organizationId,
-        eq(schema.conversation.isTest, false),
-        since ? gt(schema.conversation.updatedAt, since) : undefined
+  const [rows, connection] = await Promise.all([
+    db
+      .select({
+        conversation: schema.conversation,
+        contact: schema.contact,
+        preview: previewSql,
+        stageName: stageSql,
+        anuncio: anuncioDeLista,
+      })
+      .from(schema.conversation)
+      .innerJoin(
+        schema.contact,
+        eq(schema.conversation.contactId, schema.contact.id)
       )
-    )
-    .orderBy(desc(sql`coalesce(${schema.conversation.lastMessageAt}, ${schema.conversation.createdAt})`));
+      .leftJoin(schema.adAttribution, anuncioDeLaConversacion)
+      .where(
+        scoped(
+          schema.conversation.organizationId,
+          organizationId,
+          eq(schema.conversation.isTest, false),
+          since ? gt(schema.conversation.updatedAt, since) : undefined
+        )
+      )
+      .orderBy(desc(sql`coalesce(${schema.conversation.lastMessageAt}, ${schema.conversation.createdAt})`)),
+    whatsappUiConnection(organizationId),
+  ]);
+
+  const whatsappProvider = connection.provider;
 
   return rows.map((r) =>
     serializeConversation(
@@ -92,7 +102,9 @@ export async function listConversations(
       r.contact,
       r.preview,
       r.stageName,
-      aAnuncioDeLista(r.anuncio)
+      aAnuncioDeLista(r.anuncio),
+      whatsappProvider,
+      connection.blockedReason
     )
   );
 }
@@ -102,28 +114,32 @@ export async function getConversation(
   conversationId: string
 ) {
   const db = getDb();
-  const rows = await db
-    .select({
-      conversation: schema.conversation,
-      contact: schema.contact,
-      anuncio: anuncioDeLista,
-    })
-    .from(schema.conversation)
-    .innerJoin(
-      schema.contact,
-      eq(schema.conversation.contactId, schema.contact.id)
-    )
-    .leftJoin(schema.adAttribution, anuncioDeLaConversacion)
-    .where(
-      scoped(
-        schema.conversation.organizationId,
-        organizationId,
-        eq(schema.conversation.id, conversationId)
+  const [rows, connection] = await Promise.all([
+    db
+      .select({
+        conversation: schema.conversation,
+        contact: schema.contact,
+        anuncio: anuncioDeLista,
+      })
+      .from(schema.conversation)
+      .innerJoin(
+        schema.contact,
+        eq(schema.conversation.contactId, schema.contact.id)
       )
-    )
-    .limit(1);
+      .leftJoin(schema.adAttribution, anuncioDeLaConversacion)
+      .where(
+        scoped(
+          schema.conversation.organizationId,
+          organizationId,
+          eq(schema.conversation.id, conversationId)
+        )
+      )
+      .limit(1),
+    whatsappUiConnection(organizationId),
+  ]);
   const row = rows[0];
-  return row ? { ...row, anuncio: aAnuncioDeLista(row.anuncio) } : null;
+  const whatsappProvider = connection.provider;
+  return row ? { ...row, anuncio: aAnuncioDeLista(row.anuncio), whatsappProvider, whatsappBlockedReason: connection.blockedReason } : null;
 }
 
 export async function listMessages(
@@ -155,9 +171,14 @@ export function serializeConversation(
   contact: typeof schema.contact.$inferSelect,
   preview: string | null = null,
   stageName: string | null = null,
-  anuncio: ConversationDto["anuncio"] = null
+  anuncio: ConversationDto["anuncio"] = null,
+  whatsappProvider: WhatsAppProviderKind = "meta",
+  whatsappBlockedReason: string | null = null
 ): ConversationDto {
-  const caps = capabilitiesFor(c.channel);
+  const effectiveProvider = c.channel === "whatsapp" ? whatsappProvider : "meta";
+  const blockedReason = c.channel === "whatsapp" ? whatsappBlockedReason : null;
+  const caps = capabilitiesForConnection(c.channel, effectiveProvider);
+  const wMs = windowMsForConnection(c.channel, effectiveProvider);
   // 024: la extensión humana solo existe en los canales que la declaran.
   const reply =
     caps.humanAgentWindowMs !== null
@@ -174,13 +195,9 @@ export function serializeConversation(
     lastInboundAt: c.lastInboundAt?.toISOString() ?? null,
     lastMessageAt: c.lastMessageAt?.toISOString() ?? null,
     unreadCount: c.unreadCount,
-    // 022: la ventana es la del canal (48 h en TikTok, 24 en los demás).
-    windowOpen: isWindowOpen(c.lastInboundAt, new Date(), windowMsFor(c.channel)),
-    windowRemainingMs: windowRemainingMs(
-      c.lastInboundAt,
-      new Date(),
-      windowMsFor(c.channel)
-    ),
+    // 022 · 076: ventana según canal y proveedor activo (`null` = sesión abierta).
+    windowOpen: !blockedReason && isWindowOpen(c.lastInboundAt, new Date(), wMs),
+    windowRemainingMs: blockedReason ? 0 : windowRemainingMs(c.lastInboundAt, new Date(), wMs),
     humanWindow: reply
       ? { open: reply.humanAgentTag, remainingMs: reply.humanAgentTag ? reply.operatorRemainingMs : 0 }
       : null,
@@ -189,6 +206,9 @@ export function serializeConversation(
       structured: caps.structuredMessages,
       // 039: la UI solo ofrece «Responder» donde el canal cita.
       quoteReply: caps.quoteReplies,
+      templatesSupported: caps.templatesSupported,
+      windowless: caps.windowMs === null,
+      ...(blockedReason ? { sendBlockedReason: blockedReason } : {}),
     },
     preview,
     anuncio,

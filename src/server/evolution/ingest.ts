@@ -1,4 +1,5 @@
 import { getDb } from "@/lib/db";
+import { publish } from "@/server/events/bus";
 import { getOrCreateContactByIdentity } from "@/server/inbox/identity";
 import { ingestInboundMessage, ingestManualEcho } from "@/server/inbox/ingest";
 import { applyStatusUpdate, MissingTargetMessageError } from "@/server/inbox/status";
@@ -465,27 +466,38 @@ export async function processEvolutionWebhookPayload(
       const patch = normalizeEvolutionConnectionUpdate(envelope.data);
       if (!patch) return;
 
-      await getDb().transaction(async (tx) => {
+      const updated = await getDb().transaction(async (tx) => {
         await acquireOrgLockInTx(tx, organizationId);
         const current = await getEvolutionCredentialsByInstanceName(envelope.instance, tx);
         if (!current || !matchesVerifiedConnection(current, verificationParams)) {
-          return;
+          return null;
         }
 
         if (eventTimestamp) {
           const eventMs = eventTimestamp.getTime();
           if (eventMs < current.createdAt.getTime()) {
-            return;
+            return null;
           }
           const lastKnownMs = lastConnectionEventAtByCredId.get(current.id);
           if (lastKnownMs !== undefined && eventMs < lastKnownMs) {
-            return;
+            return null;
           }
           lastConnectionEventAtByCredId.set(current.id, eventMs);
         }
 
         await updateEvolutionConnectionState(organizationId, patch, tx);
+        return {
+          status: patch.status,
+          phoneNumber: patch.phoneNumber ?? current.phoneNumber ?? null,
+          profileName: current.profileName ?? null,
+        };
       });
+      if (updated) {
+        publish(organizationId, {
+          type: "whatsapp.connection",
+          data: updated,
+        });
+      }
       return;
     }
 

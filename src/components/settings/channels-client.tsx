@@ -32,9 +32,10 @@ type Health = { level: Level; message: string };
 type Row = {
   channel: Channel;
   connected: boolean;
-  source: "meta" | "zernio" | null;
+  source: "meta" | "evolution" | "zernio" | null;
+  problem?: string;
   account: string | null;
-  status: "connected" | "reconnect_required" | null;
+  status: "connected" | "disconnected" | "connecting" | "reconnect_required" | null;
   lastInboundAt: string | null;
   health: {
     account: Health;
@@ -194,11 +195,15 @@ export function ChannelsClient() {
                 </Link>
               </div>
 
+              {r.problem && <p role="status" className="text-xs text-danger-text">{r.problem}</p>}
               {r.connected && (
                 <dl className="grid gap-x-6 gap-y-1.5 text-sm sm:grid-cols-[9.5rem_1fr]">
                   <dt className="text-text-2">Cuenta</dt>
                   <dd>
                     {r.account ?? "Sin nombre"}
+                    {r.channel === "whatsapp" && r.source === "evolution" && (
+                      <span className="text-text-2"> · por Evolution API</span>
+                    )}
                     {r.channel !== "whatsapp" && (
                       <span className="text-text-2">
                         {" "}
@@ -319,7 +324,16 @@ export function ChannelsClient() {
  * de una cuenta que Zernio pide reconectar sería la pantalla mintiendo.
  */
 function Estado({ row }: { row: Row }) {
-  if (!row.connected) return <Badge variant="secondary">Sin conectar</Badge>;
+  if (row.problem) return <Badge variant="destructive">Revisar conexión</Badge>;
+  if (!row.connected) {
+    if (row.status === "reconnect_required") {
+      return <Badge variant="destructive">Hay que reconectar</Badge>;
+    }
+    if (row.status === "connecting") {
+      return <Badge variant="warning">Conectando</Badge>;
+    }
+    return <Badge variant="secondary">Sin conectar</Badge>;
+  }
   if (row.status === "reconnect_required") {
     return <Badge variant="destructive">Hay que reconectar</Badge>;
   }

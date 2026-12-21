@@ -103,6 +103,13 @@ export type RemoteInstanceInfo = {
   profileName: string | null;
 };
 
+export type EvolutionRemoteContact = {
+  remoteJid: string | null;
+  name: string | null;
+  pushName: string | null;
+  verifiedName: string | null;
+};
+
 export type EvolutionWebhookConfig = {
   enabled: boolean;
   url: string;
@@ -340,7 +347,7 @@ async function readResponseTextBounded(
 ): Promise<string> {
   const declaredLength = parseContentLengthHeader(res.headers);
   if (declaredLength !== null && declaredLength > maxBytes) {
-    await res.body?.cancel().catch(() => {});
+    await res.body?.cancel().catch(() => { });
     throw new EvolutionApiError(
       "La respuesta de Evolution API excede el límite de tamaño permitido",
       {
@@ -375,7 +382,7 @@ async function readResponseTextBounded(
         totalBytes += value.byteLength;
         if (totalBytes > maxBytes) {
           parts.length = 0;
-          await reader.cancel().catch(() => {});
+          await reader.cancel().catch(() => { });
           throw new EvolutionApiError(
             "La respuesta de Evolution API excede el límite de tamaño permitido",
             {
@@ -393,7 +400,7 @@ async function readResponseTextBounded(
       return out;
     } catch (err) {
       parts.length = 0;
-      await reader.cancel().catch(() => {});
+      await reader.cancel().catch(() => { });
       if (err instanceof EvolutionApiError) throw err;
       if (didTimeout()) {
         throw new EvolutionApiError("Evolution API tardó demasiado en entregar la respuesta", {
@@ -522,7 +529,7 @@ export async function evolutionRequest<T>(
     }
 
     if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) {
-      await res.body?.cancel().catch(() => {});
+      await res.body?.cancel().catch(() => { });
       throw new EvolutionApiError(
         "Evolution API intentó redirigir la solicitud; redirección bloqueada",
         {
@@ -846,4 +853,55 @@ export async function fetchInstanceByName(
       nonEmptyOrNull(matched.profileName) ??
       nonEmptyOrNull(matched.instance?.profileName),
   };
+}
+
+const findContactItemSchema = z
+  .object({
+    id: z.string().nullish(),
+    remoteJid: z.string().nullish(),
+    jid: z.string().nullish(),
+    name: z.string().nullish(),
+    pushName: z.string().nullish(),
+    verifiedName: z.string().nullish(),
+    notify: z.string().nullish(),
+  })
+  .passthrough();
+
+const findContactsResponseSchema = z.union([
+  z.array(findContactItemSchema),
+  z
+    .object({
+      contacts: z.array(findContactItemSchema),
+    })
+    .passthrough(),
+]);
+
+/**
+ * Consulta contactos conocidos de la instancia en Evolution API v2.3.7
+ * (`POST /chat/findContacts/{instanceName}`).
+ */
+export async function findContacts(
+  instanceName: string,
+  opts: EvolutionClientOptions = {}
+): Promise<EvolutionRemoteContact[]> {
+  const safeName = assertValidInstanceName(instanceName);
+  const data = await evolutionRequest(
+    `/chat/findContacts/${encodeURIComponent(safeName)}`,
+    {
+      ...opts,
+      method: "POST",
+      body: {},
+      schema: findContactsResponseSchema,
+    }
+  );
+  const items = Array.isArray(data) ? data : data.contacts;
+  return items.map((item) => ({
+    remoteJid:
+      nonEmptyOrNull(item.remoteJid) ??
+      nonEmptyOrNull(item.jid) ??
+      nonEmptyOrNull(item.id),
+    name: nonEmptyOrNull(item.name),
+    pushName: nonEmptyOrNull(item.pushName) ?? nonEmptyOrNull(item.notify),
+    verifiedName: nonEmptyOrNull(item.verifiedName),
+  }));
 }

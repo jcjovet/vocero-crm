@@ -3,6 +3,8 @@ import { CHANNEL_ORDER, type Channel } from "@/lib/channels";
 import { getDb, schema } from "@/lib/db";
 import { scoped } from "@/lib/db/tenant";
 import { enabledChannels } from "@/server/channels/enabled";
+import { getEvolutionConnectionSummary } from "@/server/evolution/credentials";
+import { evolutionSendBlockedReason } from "@/server/evolution/connection-ui";
 import { getInstagramCredentialsByOrg } from "@/server/instagram/credentials";
 import { getMessengerCredentialsByOrg } from "@/server/messenger/credentials";
 import { getCredentialsByOrg } from "@/server/whatsapp/credentials";
@@ -38,14 +40,15 @@ import {
 export type ChannelStatus = {
   channel: Channel;
   connected: boolean;
-  source: "meta" | "zernio" | null;
+  source: "meta" | "evolution" | "zernio" | null;
   /** La cuenta, el número o la página, como lo reconoce una persona. */
   account: string | null;
-  status: "connected" | "reconnect_required" | null;
+  status: "connected" | "disconnected" | "connecting" | "reconnect_required" | null;
   /** ISO-8601 del último mensaje de un cliente por ese canal; null si ninguno. */
   lastInboundAt: string | null;
   /** Solo con fuente Zernio. */
   health: { account: Health; webhook: WebhookHealth } | null;
+  problem?: string;
 };
 
 const SIN_ZERNIO: Health = {
@@ -109,9 +112,10 @@ function saludDe(conn: ZernioConnection, lectura: Lectura): ChannelStatus["healt
 
 export async function channelsStatus(organizationId: string): Promise<ChannelStatus[]> {
   const encendidos = enabledChannels();
-  const [ultimos, wa, ig, fb, zernio] = await Promise.all([
+  const [ultimos, wa, evo, ig, fb, zernio] = await Promise.all([
     lastInboundByChannel(organizationId),
     getCredentialsByOrg(organizationId),
+    getEvolutionConnectionSummary(organizationId),
     encendidos.has("instagram") ? getInstagramCredentialsByOrg(organizationId) : null,
     encendidos.has("messenger") ? getMessengerCredentialsByOrg(organizationId) : null,
     zernioConnectionsOfOrg(organizationId),
@@ -129,14 +133,27 @@ export async function channelsStatus(organizationId: string): Promise<ChannelSta
     const base = { channel, lastInboundAt: ultimos[channel] ?? null };
 
     if (channel === "whatsapp") {
-      filas.push({
-        ...base,
-        connected: Boolean(wa),
-        source: wa ? "meta" : null,
-        account: wa?.displayPhoneNumber ?? null,
-        status: wa?.status ?? null,
-        health: null,
-      });
+      if (evo) {
+        const problem = evolutionSendBlockedReason(organizationId, evo, Boolean(wa));
+        filas.push({
+          ...base,
+          connected: !problem,
+          ...(problem ? { problem } : {}),
+          source: "evolution",
+          account: evo.phoneNumber ?? evo.profileName ?? evo.instanceName,
+          status: problem && evo.status === "connected" ? "reconnect_required" : evo.status,
+          health: null,
+        });
+      } else {
+        filas.push({
+          ...base,
+          connected: Boolean(wa),
+          source: wa ? "meta" : null,
+          account: wa?.displayPhoneNumber ?? null,
+          status: wa?.status ?? null,
+          health: null,
+        });
+      }
       continue;
     }
 

@@ -52,6 +52,12 @@ export type EventHandlers = {
   }) => void;
   /** 015 — Algo cambió en la agenda (también cuando agenda la IA). */
   onBookingUpdated?: (data: { bookingId: string }) => void;
+  /** 076 (Fase 5) — Cambio de estado de la conexión WhatsApp Evolution. */
+  onWhatsAppConnection?: (data: {
+    status: string;
+    phoneNumber: string | null;
+    profileName: string | null;
+  }) => void;
   /** Se llama tras RECONECTAR (no en la conexión inicial): catch-up con refetch. */
   onReconnect?: () => void;
 };
@@ -115,6 +121,9 @@ export function useEvents(handlers: EventHandlers): void {
       listen(es, "lab.run", (d) => handlersRef.current.onLabRun?.(d as never));
       listen(es, "booking.updated", (d) =>
         handlersRef.current.onBookingUpdated?.(d as never)
+      );
+      listen(es, "whatsapp.connection", (d) =>
+        handlersRef.current.onWhatsAppConnection?.(d as never)
       );
 
       es.onerror = () => {

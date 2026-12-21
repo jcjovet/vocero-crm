@@ -7,7 +7,9 @@ import {
   Archive,
   ArchiveRestore,
   BotOff,
+  CheckCircle2,
   MessageSquareText,
+  RefreshCw,
   Search,
   Send,
   Upload,
@@ -40,6 +42,15 @@ export function ContactsClient() {
   const [creando, setCreando] = useState(false);
   const [importando, setImportando] = useState(false);
   const [escribiendo, setEscribiendo] = useState<ContactDto | null>(null);
+  const [evolutionSyncReady, setEvolutionSyncReady] = useState(false);
+  const [templatesSupported, setTemplatesSupported] = useState(true);
+  const [syncingEvo, setSyncingEvo] = useState(false);
+  const evoSyncLockRef = useRef(false);
+  const [evoSyncBanner, setEvoSyncBanner] = useState<
+    | { ok: true; created: number; updated: number; skipped: number; errors: number }
+    | { ok: false; message: string }
+    | null
+  >(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   // Mismo rescate que en la Bandeja: lo tecleado antes de que hidrate el JS
@@ -51,10 +62,32 @@ export function ContactsClient() {
 
   useEffect(() => {
     void (async () => {
-      const res = await fetch("/api/pipeline/stages").catch(() => null);
-      if (!res?.ok) return;
-      const data = (await res.json()) as { stages: { name: string }[] };
-      setStages(data.stages.map((s) => s.name));
+      const [stagesRes, waRes] = await Promise.all([
+        fetch("/api/pipeline/stages").catch(() => null),
+        fetch("/api/settings/whatsapp", { cache: "no-store" }).catch(() => null),
+      ]);
+      if (stagesRes?.ok) {
+        const data = (await stagesRes.json()) as { stages: { name: string }[] };
+        setStages(data.stages.map((s) => s.name));
+      }
+      if (waRes?.ok) {
+        const wa = (await waRes.json()) as {
+          evolutionAvailable?: boolean;
+          provider?: string | null;
+          canManage?: boolean;
+          evolution?: { status?: string } | null;
+        };
+        const isEvoProvider =
+          Boolean(wa.evolutionAvailable) &&
+          (wa.provider === "evolution" || Boolean(wa.evolution));
+        setTemplatesSupported(!isEvoProvider);
+        setEvolutionSyncReady(
+          Boolean(wa.evolutionAvailable) &&
+            wa.provider === "evolution" &&
+            wa.evolution?.status === "connected" &&
+            wa.canManage !== false
+        );
+      }
     })();
   }, []);
 
@@ -90,6 +123,47 @@ export function ContactsClient() {
     void refetch();
   }
 
+  async function syncEvolutionContacts() {
+    if (!evolutionSyncReady || evoSyncLockRef.current) return;
+    evoSyncLockRef.current = true;
+    setSyncingEvo(true);
+    setEvoSyncBanner(null);
+    try {
+      const res = await fetch("/api/contacts/sync-evolution", { method: "POST" });
+      const data = (await res.json().catch(() => null)) as {
+        created?: number;
+        updated?: number;
+        skipped?: number;
+        errors?: number;
+        error?: { message?: string };
+      } | null;
+      if (!res.ok) {
+        setEvoSyncBanner({
+          ok: false,
+          message:
+            data?.error?.message ?? "No se pudieron sincronizar los contactos de Evolution.",
+        });
+        return;
+      }
+      setEvoSyncBanner({
+        ok: true,
+        created: data?.created ?? 0,
+        updated: data?.updated ?? 0,
+        skipped: data?.skipped ?? 0,
+        errors: data?.errors ?? 0,
+      });
+      void refetch();
+    } catch {
+      setEvoSyncBanner({
+        ok: false,
+        message: "No se pudo conectar con el servidor para sincronizar contactos.",
+      });
+    } finally {
+      evoSyncLockRef.current = false;
+      setSyncingEvo(false);
+    }
+  }
+
   return (
     <div className="flex h-full flex-col">
       <header className="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-3 sm:gap-4 sm:px-6 sm:py-4">
@@ -103,6 +177,20 @@ export function ContactsClient() {
             <Upload className="mr-1.5 h-4 w-4" strokeWidth={1.8} />
             Importar
           </Button>
+          {evolutionSyncReady && (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={syncingEvo}
+              onClick={() => void syncEvolutionContacts()}
+            >
+              <RefreshCw
+                className={syncingEvo ? "mr-1.5 h-4 w-4 animate-spin" : "mr-1.5 h-4 w-4"}
+                strokeWidth={1.8}
+              />
+              {syncingEvo ? "Sincronizando…" : "Sincronizar WhatsApp"}
+            </Button>
+          )}
         </div>
         <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto sm:gap-3">
           <label className="flex items-center gap-2 text-xs text-muted-foreground">
@@ -144,6 +232,32 @@ export function ContactsClient() {
       </header>
 
       <div className="flex-1 overflow-y-auto p-4 sm:p-6">
+        {evoSyncBanner && (
+          <div
+            role={evoSyncBanner.ok ? "status" : "alert"}
+            className={
+              evoSyncBanner.ok
+                ? "mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-success-soft bg-success-tint px-4 py-3 text-sm text-success-text"
+                : "mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-danger-soft bg-danger-tint px-4 py-3 text-sm text-danger-text"
+            }
+          >
+            <div className="flex items-center gap-2">
+              {evoSyncBanner.ok && <CheckCircle2 className="h-4 w-4 shrink-0" />}
+              <span>
+                {evoSyncBanner.ok
+                  ? `Sincronización completa: ${evoSyncBanner.created} nuevos · ${evoSyncBanner.updated} actualizados · ${evoSyncBanner.skipped} omitidos · ${evoSyncBanner.errors} errores.`
+                  : evoSyncBanner.message}
+              </span>
+            </div>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setEvoSyncBanner(null)}
+            >
+              Cerrar
+            </Button>
+          </div>
+        )}
         {contacts.length === 0 ? (
           query.trim() || stage !== "all" ? (
             <EmptyState
@@ -226,7 +340,11 @@ export function ContactsClient() {
                     variant="ghost"
                     size="icon"
                     aria-label="Escribir primero"
-                    title="Escribir primero (con plantilla)"
+                    title={
+                      templatesSupported
+                        ? "Escribir primero (con plantilla)"
+                        : "Escribir primero (mensaje directo)"
+                    }
                     onClick={() => setEscribiendo(c)}
                   >
                     <Send className="h-4 w-4" />
@@ -284,6 +402,7 @@ export function ContactsClient() {
             </div>
             <StartConversation
               contactId={escribiendo.id}
+              initialTemplatesSupported={templatesSupported}
               onStarted={() => {
                 const contactId = escribiendo.id;
                 setEscribiendo(null);

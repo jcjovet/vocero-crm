@@ -2,6 +2,8 @@ import { getDb, schema } from "@/lib/db";
 import { scoped } from "@/lib/db/tenant";
 import { estadoIaDe, mensajeDeEstado } from "@/lib/ai/provider";
 import { agendaEnabled } from "@/server/agenda/flag";
+import { evolutionEnabled } from "@/server/evolution/flag";
+import { evolutionSendBlockedReason } from "@/server/evolution/connection-ui";
 import { verifyCalendar } from "./calendar-verifiers";
 import { leerConfigDespacho, urlSaludCerebro } from "@/server/brains/config";
 import { getBrainHealth } from "@/server/bot/status";
@@ -74,7 +76,57 @@ export async function onboardingStatus(
     .from(schema.metaCredentials)
     .where(scoped(schema.metaCredentials.organizationId, organizationId))
     .limit(1);
+  const [evoChannel] = evolutionEnabled()
+    ? await db
+        .select({ status: schema.evolutionCredentials.status, instanceName: schema.evolutionCredentials.instanceName })
+        .from(schema.evolutionCredentials)
+        .where(scoped(schema.evolutionCredentials.organizationId, organizationId))
+        .limit(1)
+    : [];
+  const evoBlocked = evoChannel ? evolutionSendBlockedReason(organizationId, evoChannel, Boolean(channel)) : null;
   const ia = await estadoIaDe(organizationId);
+
+  const whatsappStep: ReadinessStep =
+    channel && evoChannel
+      ? {
+          key: "whatsapp",
+          label: "WhatsApp",
+          status: "pending",
+          nextAction: "Resuelve el conflicto de conexión en Ajustes → WhatsApp",
+          href: "/settings/whatsapp",
+          problem:
+            "Hay credenciales activas de Meta y Evolution al mismo tiempo: desconecta una para operar.",
+        }
+      : evoChannel
+        ? {
+            key: "whatsapp",
+            label: "WhatsApp",
+            status: evoBlocked ? "pending" : "ready",
+            nextAction:
+              !evoBlocked
+                ? "Número conectado por Evolution"
+                : evoChannel.status === "connecting"
+                  ? "Escanea el código QR en Ajustes → WhatsApp"
+                  : "Conecta o vuelve a escanear el QR en Ajustes → WhatsApp",
+            href: "/settings/whatsapp",
+            problem: evoBlocked,
+          }
+        : {
+            key: "whatsapp",
+            label: "WhatsApp",
+            status: channel?.status === "connected" ? "ready" : "pending",
+            nextAction:
+              channel?.status === "connected"
+                ? "Número conectado"
+                : channel
+                  ? "Vuelve a conectar el número con un token vigente"
+                  : "Vincular tu número",
+            href: "/settings/whatsapp",
+            problem:
+              channel?.status === "reconnect_required"
+                ? "Meta dejó de aceptar el token de WhatsApp: vuelve a conectar el número."
+                : null,
+          };
 
   const steps: ReadinessStep[] = [
     pasoPerfil(profile, Boolean(kb)),
@@ -95,22 +147,7 @@ export async function onboardingStatus(
           ? mensajeDeEstado(ia)
           : null,
     },
-    {
-      key: "whatsapp",
-      label: "WhatsApp",
-      status: channel?.status === "connected" ? "ready" : "pending",
-      nextAction:
-        channel?.status === "connected"
-          ? "Número conectado"
-          : channel
-            ? "Vuelve a conectar el número con un token vigente"
-            : "Vincular tu número",
-      href: "/settings/whatsapp",
-      problem:
-        channel?.status === "reconnect_required"
-          ? "Meta dejó de aceptar el token de WhatsApp: vuelve a conectar el número."
-          : null,
-    },
+    whatsappStep,
     await pasoCerebro(),
   ];
 

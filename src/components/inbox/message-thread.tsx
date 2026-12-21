@@ -13,6 +13,7 @@ import {
   Lock,
   MapPin,
   Paperclip,
+  RefreshCw,
   Reply,
   Smartphone,
   Sparkles,
@@ -387,6 +388,7 @@ export function MessageThread({
   onReact,
   reaccionBloqueada = null,
   onAskPlainText,
+  onCheckDeliveryStatus,
 }: {
   messages: MessageDto[];
   /**
@@ -413,6 +415,8 @@ export function MessageThread({
   onReact?: (m: MessageDto, emoji: string) => Promise<string | null>;
   /** 072 — Por qué no se puede reaccionar ahora (ventana cerrada), o null. */
   reaccionBloqueada?: string | null;
+  /** 076 (Fase 5) — Refresca el hilo desde servidor para conciliar envíos inciertos. */
+  onCheckDeliveryStatus?: () => void;
 }) {
   const scrollRef = useRef<HTMLDivElement>(null);
   // 045 — El hilo se queda abajo mientras crece (una foto o un audio que
@@ -683,19 +687,50 @@ export function MessageThread({
                     </p>
                   </details>
                 )}
-                {out && m.status === "failed" && (
-                  // El triángulo solo decía "algo falló". El motivo lo manda
-                  // Meta y lo guardábamos sin enseñarlo nunca.
-                  <p className="mt-1.5 flex items-start gap-1.5 rounded-md border border-danger-soft bg-danger-tint px-2 py-1.5 text-[11.5px] leading-snug text-danger-text">
-                    <AlertTriangle
-                      className="mt-[1px] h-3.5 w-3.5 shrink-0"
-                      strokeWidth={1.8}
-                    />
-                    <span>
-                      <span className="font-semibold">No se entregó.</span>{" "}
-                      {m.error ?? "Meta no informó el motivo."}
-                    </span>
-                  </p>
+                {out && m.deliveryUncertainty ? (
+                  <div
+                    data-uncertain-delivery={m.id}
+                    className="mt-1.5 space-y-1.5 rounded-md border border-warning-soft bg-warning-tint px-2.5 py-2 text-[11.5px] leading-snug text-warning-text"
+                  >
+                    <p className="flex items-start gap-1.5">
+                      <AlertTriangle
+                        className="mt-[1px] h-3.5 w-3.5 shrink-0"
+                        strokeWidth={1.8}
+                      />
+                      <span>
+                        <span className="font-semibold">Envío sin confirmar.</span>{" "}
+                        {m.deliveryHint ??
+                          m.error ??
+                          "Envío sin confirmación. Verifica en WhatsApp antes de reenviar"}
+                      </span>
+                    </p>
+                    {onCheckDeliveryStatus && (
+                      <button
+                        type="button"
+                        onClick={onCheckDeliveryStatus}
+                        className="inline-flex items-center gap-1 rounded border border-warning-soft bg-background px-2 py-0.5 text-[11px] font-medium text-foreground hover:bg-subtle"
+                      >
+                        <RefreshCw className="h-3 w-3" strokeWidth={1.8} />
+                        Verificar estado
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  out &&
+                  m.status === "failed" && (
+                    // El triángulo solo decía "algo falló". El motivo lo manda
+                    // el proveedor y antes lo guardábamos sin enseñarlo.
+                    <p className="mt-1.5 flex items-start gap-1.5 rounded-md border border-danger-soft bg-danger-tint px-2 py-1.5 text-[11.5px] leading-snug text-danger-text">
+                      <AlertTriangle
+                        className="mt-[1px] h-3.5 w-3.5 shrink-0"
+                        strokeWidth={1.8}
+                      />
+                      <span>
+                        <span className="font-semibold">No se entregó.</span>{" "}
+                        {m.error ?? "El proveedor no informó el motivo."}
+                      </span>
+                    </p>
+                  )
                 )}
               </div>
               {/* 072 — Las reacciones, pegadas bajo la burbuja. */}

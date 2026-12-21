@@ -1,5 +1,8 @@
 import { z } from "zod";
 import { apiError, parseBody, withAuth } from "@/lib/api";
+import { canConfigure } from "@/lib/auth/roles";
+import { isEvolutionConfigured } from "@/server/evolution/config";
+import { getEvolutionInstanceInfo } from "@/server/evolution/instances";
 import {
   desconectarCanal,
   ensureNoEvolutionCredentials,
@@ -23,19 +26,56 @@ import {
 export const dynamic = "force-dynamic";
 
 export const GET = withAuth(async (session) => {
-  const creds = await getCredentialsByOrg(session.organizationId);
-  if (!creds) return Response.json({ connection: null });
-  return Response.json({
-    connection: {
-      wabaId: creds.wabaId,
-      messagingAccountId: creds.messagingAccountId,
-      phoneNumberId: creds.phoneNumberId,
-      displayPhoneNumber: creds.displayPhoneNumber,
-      verifiedName: creds.verifiedName,
-      status: creds.status,
-      tokenLast4: tokenLast4(creds.token),
+  const evolutionAvailable = isEvolutionConfigured();
+  const [creds, evoSummary] = await Promise.all([
+    getCredentialsByOrg(session.organizationId),
+    evolutionAvailable
+      ? getEvolutionInstanceInfo(session.organizationId)
+      : Promise.resolve(null),
+  ]);
+
+  const metaConnection = creds
+    ? {
+        wabaId: creds.wabaId,
+        messagingAccountId: creds.messagingAccountId,
+        phoneNumberId: creds.phoneNumberId,
+        displayPhoneNumber: creds.displayPhoneNumber,
+        verifiedName: creds.verifiedName,
+        status: creds.status,
+        tokenLast4: tokenLast4(creds.token),
+      }
+    : null;
+
+  const evolutionConnection =
+    evolutionAvailable && evoSummary
+      ? {
+          instanceName: evoSummary.instanceName,
+          phoneNumber: evoSummary.phoneNumber,
+          profileName: evoSummary.profileName,
+          status: evoSummary.status,
+          createdAt: evoSummary.createdAt.toISOString(),
+        }
+      : null;
+
+  const provider =
+    metaConnection && evolutionConnection
+      ? "conflict"
+      : evolutionConnection
+        ? "evolution"
+        : metaConnection
+          ? "meta"
+          : null;
+
+  return Response.json(
+    {
+      connection: metaConnection,
+      canManage: canConfigure(session.role),
+      evolutionAvailable,
+      provider,
+      ...(evolutionAvailable ? { evolution: evolutionConnection } : {}),
     },
-  });
+    { headers: { "Cache-Control": "no-store" } }
+  );
 });
 
 const putSchema = z.object({

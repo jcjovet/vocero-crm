@@ -79,7 +79,7 @@ const orgLocks = new Map<string, Promise<void>>();
  * para evitar dobles creaciones en Evolution API ante clics o peticiones
  * simultáneas. La unicidad final en múltiples procesos la garantiza Postgres.
  */
-async function withOrgLock<T>(
+export async function withOrgLock<T>(
   organizationId: string,
   fn: () => Promise<T>
 ): Promise<T> {
@@ -189,7 +189,7 @@ type RemoteOwnershipResult =
  * Solo retorna `{ status: "not_found" }` cuando Evolution confirma ausencia
  * (`404` o `200 []` sin coincidencia).
  */
-async function verifyRemoteOwnership(
+export async function verifyRemoteOwnership(
   organizationId: string,
   instanceName: string,
   expectedInstanceId: string | null | undefined

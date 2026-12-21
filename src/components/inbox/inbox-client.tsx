@@ -13,6 +13,7 @@ import type {
   QuotedMessageDto,
 } from "@/lib/types";
 import { CHANNEL_LABEL, type Channel } from "@/lib/channels";
+import { parseSendFailure, type SendFailureDetails } from "@/lib/send-idempotency";
 import { canalReacciona, MOTIVO_VENTANA_CERRADA, type ReaccionDto } from "@/lib/reacciones";
 import { ChannelBadge } from "@/components/channel-badge";
 import { useEvents } from "@/components/use-events";
@@ -214,6 +215,7 @@ export function InboxClient({
   }, [contactParam, conversations, select]);
 
   useEvents({
+    onWhatsAppConnection: () => { void refetchJunta(); },
     // 050 — Se relee la lista: `puedeBorrar` depende de quién mira.
     onNoteNew: ({ conversationId }) => {
       if (selectedIdRef.current === conversationId) void refetchNotas(conversationId);
@@ -389,9 +391,22 @@ export function InboxClient({
    * jamás se pierde en silencio.
    */
   const sendText = useCallback(
-    async (text: string, cita: MessageDto | null = null): Promise<string | null> => {
+    async (
+      text: string,
+      cita: MessageDto | null = null,
+      idempotencyKey?: string
+    ): Promise<SendFailureDetails | null> => {
       const conversationId = selectedIdRef.current;
-      if (!conversationId) return "Sin conversación seleccionada";
+      if (!conversationId) {
+        return {
+          code: "no_conversation",
+          message: "Sin conversación seleccionada",
+          uncertain: false,
+          retryable: false,
+          attemptId: null,
+          messageId: null,
+        };
+      }
 
       const tmpId = `tmp_${++tmpSeq.current}`;
       setPending((prev) => [
@@ -406,24 +421,38 @@ export function InboxClient({
       ]);
       const drop = () => setPending((prev) => prev.filter((p) => p.id !== tmpId));
 
-      const run = async (): Promise<string | null> => {
+      const run = async (): Promise<SendFailureDetails | null> => {
         const res = await fetch(`/api/conversations/${conversationId}/messages`, {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: {
+            "content-type": "application/json",
+            ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}),
+          },
           body: JSON.stringify(
             cita ? { text, replyToMessageId: cita.id } : { text }
           ),
         }).catch(() => null);
         if (!res) {
           drop();
-          return "Sin conexión con el servidor";
+          return {
+            code: "network_error",
+            message:
+              "Sin conexión con el servidor. Verifica en WhatsApp o reintenta con el mismo mensaje.",
+            uncertain: false,
+            retryable: true,
+            attemptId: null,
+            messageId: null,
+          };
         }
         if (!res.ok) {
-          const data = (await res.json().catch(() => null)) as {
-            error?: { message?: string };
-          } | null;
+          const data = await res.json().catch(() => null);
+          const failure = parseSendFailure(res.status, data);
+          if (failure.uncertain) {
+            await refetchMessages(conversationId);
+            void refetchConversations();
+          }
           drop();
-          return data?.error?.message ?? "No se pudo enviar el mensaje";
+          return failure;
         }
         // Primero traer el mensaje real, después quitar el provisional: al
         // revés, la burbuja parpadearía.
@@ -542,18 +571,20 @@ export function InboxClient({
                           : "text-text-3"
                     )}
                   >
-                    {selected.windowOpen
-                      ? "ventana abierta"
-                      : selected.humanWindow?.open
-                        ? // 024: pasadas 24 h en Instagram o Messenger solo
-                          // contesta una persona. No se llama «atención
-                          // humana»: eso ya es el traspaso, con la IA en pausa.
-                          "ventana humana"
-                        : selected.contact.phone
-                        ? formatPhone(selected.contact.phone)
-                        : // Instagram no tiene teléfono: decir "Sin teléfono"
-                          // sería contestar una pregunta que nadie hizo.
-                          CHANNEL_LABEL[selected.channel]}
+                    {selected.composer.windowless
+                      ? "sesión activa"
+                      : selected.windowOpen
+                        ? "ventana abierta"
+                        : selected.humanWindow?.open
+                          ? // 024: pasadas 24 h en Instagram o Messenger solo
+                            // contesta una persona. No se llama «atención
+                            // humana»: eso ya es el traspaso, con la IA en pausa.
+                            "ventana humana"
+                          : selected.contact.phone
+                            ? formatPhone(selected.contact.phone)
+                            : // Instagram no tiene teléfono: decir "Sin teléfono"
+                              // sería contestar una pregunta que nadie hizo.
+                              CHANNEL_LABEL[selected.channel]}
                   </p>
                 </div>
               </div>
@@ -610,6 +641,12 @@ export function InboxClient({
                 messages={thread}
                 notas={notas}
                 eventos={eventos}
+                onCheckDeliveryStatus={() => {
+                  if (selectedIdRef.current) {
+                    void refetchMessages(selectedIdRef.current);
+                    void refetchConversations();
+                  }
+                }}
                 onBorrarNota={async (n) => {
                   if (!window.confirm("¿Borrar esta nota interna?")) return;
                   const res = await fetch(`/api/conversations/${n.conversationId}/notes/${n.id}`, {

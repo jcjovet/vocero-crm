@@ -55,6 +55,15 @@ export type SseEvent =
   | { type: "note.deleted"; data: { conversationId: string; noteId: string } }
   /** 015 — algo cambió en la agenda: la pantalla de Citas se refresca sola. */
   | { type: "booking.updated"; data: { bookingId: string } }
+  /** 076 (Fase 5) — Cambio de estado de la conexión WhatsApp Evolution (sin secretos). */
+  | {
+      type: "whatsapp.connection";
+      data: {
+        status: string;
+        phoneNumber: string | null;
+        profileName: string | null;
+      };
+    }
   | {
       type: "lab.run";
       data: {

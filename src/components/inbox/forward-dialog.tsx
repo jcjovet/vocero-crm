@@ -1,10 +1,15 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Paperclip } from "lucide-react";
+import { AlertTriangle, Paperclip } from "lucide-react";
 import type { ConversationDto, MessageDto } from "@/lib/types";
 import { CHANNEL_LABEL } from "@/lib/channels";
 import { claseReenvio, llevaPie, nombreReenvio } from "@/lib/reenvio";
+import {
+  parseSendFailure,
+  resolveIntentIdempotencyKey,
+  type SendIntentState,
+} from "@/lib/send-idempotency";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -35,7 +40,9 @@ export function ForwardDialog({
   const adjunto = claseReenvio(message) === "adjunto";
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [uncertain, setUncertain] = useState<string | null>(null);
   const busy = useRef(false);
+  const intentRef = useRef<SendIntentState | null>(null);
 
   // Un adjunto solo va a donde se pueden recibir adjuntos (hoy, WhatsApp); un
   // texto, a cualquiera. Nunca a la del propio mensaje.
@@ -47,7 +54,7 @@ export function ForwardDialog({
     `${c.contact.name} ${c.contact.phone ?? ""}`.toLocaleLowerCase("es").includes(q)
   );
   const selected = candidates.find((c) => c.id === targetId);
-  const canSend = Boolean(selected?.windowOpen);
+  const canSend = Boolean(selected?.windowOpen) && !selected?.composer.sendBlockedReason && !uncertain;
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -59,6 +66,12 @@ export function ForwardDialog({
 
   async function send() {
     if (!canSend || !selected || busy.current) return;
+    const intent = resolveIntentIdempotencyKey(
+      intentRef.current,
+      `fwd:${message.id}:${selected.id}:${conPie ? caption : ""}`,
+      "fwd"
+    );
+    intentRef.current = intent;
     busy.current = true;
     setSending(true);
     setError(null);
@@ -67,7 +80,10 @@ export function ForwardDialog({
         `/api/conversations/${selected.id}/messages/forward`,
         {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: {
+            "content-type": "application/json",
+            "Idempotency-Key": intent.key,
+          },
           body: JSON.stringify({
             sourceMessageId: message.id,
             ...(conPie ? { caption } : {}),
@@ -75,12 +91,23 @@ export function ForwardDialog({
         }
       );
       if (!res.ok) {
-        const data = (await res.json().catch(() => null)) as {
-          error?: { message?: string };
-        } | null;
-        setError(data?.error?.message ?? "No se pudo reenviar. Intenta de nuevo.");
+        const data = await res.json().catch(() => null);
+        const failure = parseSendFailure(res.status, data);
+        if (failure.uncertain) {
+          intentRef.current = {
+            ...intent,
+            uncertain: true,
+            attemptId: failure.attemptId,
+            messageId: failure.messageId,
+          };
+          setUncertain(failure.message);
+          return;
+        }
+        if (!failure.retryable) intentRef.current = null;
+        setError(failure.message);
         return;
       }
+      intentRef.current = null;
       onSent(selected.contact.name);
     } catch {
       setError("No se pudo conectar con el servidor. Intenta reenviar de nuevo.");
@@ -186,6 +213,15 @@ export function ForwardDialog({
             <p className="p-2.5 text-sm text-text-3">No hay conversaciones que coincidan.</p>
           )}
         </fieldset>
+        {uncertain && (
+          <div
+            role="alert"
+            className="mb-3 flex items-start gap-2 rounded-md border border-warning-soft bg-warning-tint p-2.5 text-xs text-warning-text"
+          >
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>{uncertain}</span>
+          </div>
+        )}
         {error && (
           <p
             role="alert"

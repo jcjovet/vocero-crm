@@ -15,6 +15,12 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { EmbeddedSignup } from "./embedded-signup";
 import { EntregasCard } from "./entregas-card";
+import { EvolutionWizard } from "./evolution-wizard";
+import type {
+  EvolutionConnectionPublic,
+  WhatsAppProviderChoice,
+} from "@/lib/evolution-ui";
+import { cn } from "@/lib/utils";
 
 type Connection = {
   wabaId: string;
@@ -54,20 +60,60 @@ type LastRegistration = {
   from: "save" | "button" | "embedded";
 };
 
-export function WhatsappWizard() {
-  const [connection, setConnection] = useState<Connection | null>(null);
+export type WhatsappWizardSnapshot = {
+  connection: Connection | null;
+  evolutionAvailable?: boolean;
+  evolution?: EvolutionConnectionPublic | null;
+  canManage?: boolean;
+  selectedProvider?: WhatsAppProviderChoice;
+};
+
+export function WhatsappWizard({
+  initialSnapshot,
+}: {
+  initialSnapshot?: WhatsappWizardSnapshot;
+}) {
+  const [connection, setConnection] = useState<Connection | null>(
+    initialSnapshot?.connection ?? null
+  );
+  const [evolutionAvailable, setEvolutionAvailable] = useState(
+    Boolean(initialSnapshot?.evolutionAvailable)
+  );
+  const [evolutionConnection, setEvolutionConnection] =
+    useState<EvolutionConnectionPublic | null>(initialSnapshot?.evolution ?? null);
+  const [canManage, setCanManage] = useState(initialSnapshot?.canManage ?? true);
+  const [selectedProvider, setSelectedProvider] = useState<WhatsAppProviderChoice | null>(
+    initialSnapshot?.selectedProvider ?? null
+  );
   const [webhook, setWebhook] = useState<WebhookInfo | null>(null);
-  const [loaded, setLoaded] = useState(false);
+  const [loaded, setLoaded] = useState(Boolean(initialSnapshot));
   const [registration, setRegistration] = useState<LastRegistration | null>(
     null
   );
 
   const refetch = useCallback(async () => {
     const [c, w] = await Promise.all([
-      fetch("/api/settings/whatsapp").then((r) => (r.ok ? r.json() : null)),
-      fetch("/api/settings/webhook").then((r) => (r.ok ? r.json() : null)),
+      fetch("/api/settings/whatsapp", { cache: "no-store" }).then((r) =>
+        r.ok ? r.json() : null
+      ),
+      fetch("/api/settings/webhook", { cache: "no-store" }).then((r) =>
+        r.ok ? r.json() : null
+      ),
     ]).catch(() => [null, null]);
-    if (c) setConnection(c.connection);
+    if (c) {
+      setConnection(c.connection ?? null);
+      const evoOn = Boolean(c.evolutionAvailable);
+      setEvolutionAvailable(evoOn);
+      const evoRow = evoOn ? ((c.evolution ?? null) as EvolutionConnectionPublic | null) : null;
+      setEvolutionConnection(evoRow);
+      if (typeof c.canManage === "boolean") setCanManage(c.canManage);
+      setSelectedProvider((prev) => {
+        if (!evoOn) return "meta";
+        if (evoRow && !c.connection) return "evolution";
+        if (c.connection && !evoRow) return "meta";
+        return prev ?? "meta";
+      });
+    }
     if (w) setWebhook(w);
     setLoaded(true);
   }, []);
@@ -80,88 +126,193 @@ export function WhatsappWizard() {
     return <p className="text-sm text-muted-foreground">Cargando…</p>;
   }
 
+  const activeProvider: WhatsAppProviderChoice = evolutionAvailable
+    ? selectedProvider ?? (evolutionConnection && !connection ? "evolution" : "meta")
+    : "meta";
+  const hasConflict = evolutionAvailable && Boolean(connection) && Boolean(evolutionConnection);
+
   return (
     <div className="max-w-3xl space-y-6">
-      {connection?.status === "reconnect_required" && (
-        <div className="flex flex-wrap items-start gap-2 rounded-lg border border-danger-soft bg-danger-tint p-4 text-sm">
-          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-destructive" />
-          <div className="min-w-[12rem] flex-1">
-            <p className="font-medium text-danger-text">
-              El token de WhatsApp expiró o fue revocado.
-            </p>
-            <p className="text-danger-text opacity-80">
-              Los envíos están pausados. Pega un token nuevo abajo y prueba la
-              conexión para reconectar.
-            </p>
-          </div>
-          <Desconectar
-            onHecho={() => {
-              setRegistration(null);
-              void refetch();
-            }}
-          />
-        </div>
+      {evolutionAvailable && (
+        <Card>
+          <CardHeader className="pb-3">
+            <CardTitle className="text-base">Proveedor de WhatsApp</CardTitle>
+            <CardDescription>
+              Elige cómo conectas WhatsApp en esta organización. Solo puede haber un proveedor
+              activo a la vez; tus conversaciones se conservan si cambias desconectando el actual.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            <div
+              role="tablist"
+              aria-label="Selector de proveedor WhatsApp"
+              className="grid gap-3 sm:grid-cols-2"
+            >
+              {(
+                [
+                  {
+                    id: "meta",
+                    title: "Meta WhatsApp Cloud API",
+                    desc: "Conexión oficial mediante WABA, plantillas aprobadas y ventana de 24 h.",
+                    active: Boolean(connection),
+                  },
+                  {
+                    id: "evolution",
+                    title: "Evolution API (Código QR)",
+                    desc: "Conexión directa escaneando QR sin plantillas ni límite de 24 h.",
+                    active: Boolean(evolutionConnection),
+                  },
+                ] as const
+              ).map((opt) => {
+                const selected = activeProvider === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={selected}
+                    onClick={() => setSelectedProvider(opt.id)}
+                    className={cn(
+                      "flex flex-col items-start gap-1 rounded-lg border p-3.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      selected
+                        ? "border-primary bg-brand-tint ring-1 ring-primary"
+                        : "border-border bg-card hover:bg-subtle"
+                    )}
+                  >
+                    <div className="flex w-full items-center justify-between gap-2">
+                      <span className="text-sm font-semibold">{opt.title}</span>
+                      {opt.active && <Badge variant="success">Conectado</Badge>}
+                    </div>
+                    <span className="text-xs text-muted-foreground">{opt.desc}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {hasConflict && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-lg border border-danger-soft bg-danger-tint p-3 text-sm text-danger-text"
+              >
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>
+                  Conflicto detectado: existen credenciales de Meta y Evolution al mismo tiempo.
+                  Desconecta uno de los dos proveedores para reanudar los envíos de forma segura.
+                </span>
+              </div>
+            )}
+          </CardContent>
+        </Card>
       )}
 
-      {connection && connection.status === "connected" && (
-        <div className="flex flex-wrap items-center gap-3 rounded-lg border border-success-soft bg-success-tint p-4">
-          <CheckCircle2 className="h-5 w-5 text-success" />
-          <div className="min-w-[12rem] flex-1 text-sm">
-            <p className="font-medium text-success-text">
-              Número conectado: {connection.displayPhoneNumber ?? connection.phoneNumberId}
-            </p>
-            <p className="text-success-text opacity-80">
-              {connection.verifiedName ? `${connection.verifiedName} · ` : ""}
-              token …{connection.tokenLast4}
-            </p>
-          </div>
-          <Badge variant="success">Conectado</Badge>
-          <Desconectar
-            onHecho={() => {
-              setRegistration(null);
-              void refetch();
-            }}
-          />
-        </div>
-      )}
-
-      {/* 066 — La conexión oficial con Meta. Sin la app configurada en la
-          instancia no se dibuja y queda solo el alta manual de abajo. */}
-      <EmbeddedSignup
-        onConnected={(r) => {
-          setRegistration({ result: r.webhook as WebhookRegistration, from: "embedded" });
-          void refetch();
-        }}
-      />
-      {registration?.from === "embedded" && (
-        <RegistrationNotice registration={registration.result} afterSave />
-      )}
-
-      <ConnectForm
-        // 066 — Se rehace si la conexión cambia por «Conectar con Meta»:
-        // los campos toman los IDs nuevos.
-        key={connection?.phoneNumberId ?? "sin-conexion"}
-        existing={connection}
-        registration={registration?.from === "save" ? registration.result : null}
-        onRegistration={(result) =>
-          setRegistration(result ? { result, from: "save" } : null)
-        }
-        onSaved={() => void refetch()}
-      />
-
-      {webhook && (
-        <WebhookCard
-          webhook={webhook}
-          connection={connection}
-          registration={registration?.from === "button" ? registration.result : null}
-          onRegistration={(result) =>
-            setRegistration(result ? { result, from: "button" } : null)
-          }
+      {evolutionAvailable && activeProvider === "evolution" ? (
+        <EvolutionWizard
+          connection={evolutionConnection}
+          canManage={canManage}
+          metaConnected={Boolean(connection)}
+          onChanged={() => void refetch()}
         />
-      )}
+      ) : (
+        <>
+          {evolutionAvailable && evolutionConnection && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-lg border border-warning-soft bg-warning-tint p-4 text-sm text-warning-text"
+            >
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>
+                Evolution API está activo en esta organización. Desconecta Evolution desde su
+                pestaña antes de guardar credenciales de Meta Cloud API.
+              </span>
+            </div>
+          )}
 
-      {/* 047 — Lo que llegó y no pudo entrar a la bandeja. */}
-      {connection && <EntregasCard />}
+          {connection?.status === "reconnect_required" && (
+            <div className="flex flex-wrap items-start gap-2 rounded-lg border border-danger-soft bg-danger-tint p-4 text-sm">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-destructive" />
+              <div className="min-w-[12rem] flex-1">
+                <p className="font-medium text-danger-text">
+                  El token de WhatsApp expiró o fue revocado.
+                </p>
+                <p className="text-danger-text opacity-80">
+                  Los envíos están pausados. Pega un token nuevo abajo y prueba la
+                  conexión para reconectar.
+                </p>
+              </div>
+              <Desconectar
+                onHecho={() => {
+                  setRegistration(null);
+                  void refetch();
+                }}
+              />
+            </div>
+          )}
+
+          {connection && connection.status === "connected" && (
+            <div className="flex flex-wrap items-center gap-3 rounded-lg border border-success-soft bg-success-tint p-4">
+              <CheckCircle2 className="h-5 w-5 text-success" />
+              <div className="min-w-[12rem] flex-1 text-sm">
+                <p className="font-medium text-success-text">
+                  Número conectado: {connection.displayPhoneNumber ?? connection.phoneNumberId}
+                </p>
+                <p className="text-success-text opacity-80">
+                  {connection.verifiedName ? `${connection.verifiedName} · ` : ""}
+                  token …{connection.tokenLast4}
+                </p>
+              </div>
+              <Badge variant="success">Conectado</Badge>
+              <Desconectar
+                onHecho={() => {
+                  setRegistration(null);
+                  void refetch();
+                }}
+              />
+            </div>
+          )}
+
+          {/* 066 — La conexión oficial con Meta. Sin la app configurada en la
+              instancia no se dibuja y queda solo el alta manual de abajo. */}
+          {(!evolutionAvailable || !evolutionConnection) && (
+            <>
+              <EmbeddedSignup
+                onConnected={(r) => {
+                  setRegistration({ result: r.webhook as WebhookRegistration, from: "embedded" });
+                  void refetch();
+                }}
+              />
+              {registration?.from === "embedded" && (
+                <RegistrationNotice registration={registration.result} afterSave />
+              )}
+
+              <ConnectForm
+                // 066 — Se rehace si la conexión cambia por «Conectar con Meta»:
+                // los campos toman los IDs nuevos.
+                key={connection?.phoneNumberId ?? "sin-conexion"}
+                existing={connection}
+                registration={registration?.from === "save" ? registration.result : null}
+                onRegistration={(result) =>
+                  setRegistration(result ? { result, from: "save" } : null)
+                }
+                onSaved={() => void refetch()}
+              />
+            </>
+          )}
+
+          {webhook && (
+            <WebhookCard
+              webhook={webhook}
+              connection={connection}
+              registration={registration?.from === "button" ? registration.result : null}
+              onRegistration={(result) =>
+                setRegistration(result ? { result, from: "button" } : null)
+              }
+            />
+          )}
+
+          {/* 047 — Lo que llegó y no pudo entrar a la bandeja. */}
+          {connection && <EntregasCard />}
+        </>
+      )}
     </div>
   );
 }

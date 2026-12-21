@@ -38,6 +38,8 @@ vi.mock("next/server", () => ({
 import * as schema from "@/lib/db/schema";
 import { getDb, getSql, PG_CONNECTION_OPTIONS } from "@/lib/db";
 import { insertEvolutionCredentials } from "@/server/evolution/credentials";
+import { buildEvolutionInstanceName } from "@/server/evolution/instances";
+import { syncEvolutionContactsForOrg } from "@/server/evolution/contacts-sync";
 import { evolutionScopedMessageId } from "@/server/evolution/normalizer";
 import {
   processEvolutionWebhookPayload,
@@ -176,6 +178,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
   programarFallosDePrueba(0);
   if (adminSql) {
@@ -194,6 +197,45 @@ afterAll(async () => {
 });
 
 describe("Integración real PostgreSQL — Webhooks e ingesta Evolution (Fase 3)", () => {
+  it("Fase 5.1 — importa contactos de la instancia verificada, sin sobrescribir manuales y sin hilos", async () => {
+    const orgId = makeOrgId("contacts_sync");
+    await createTestOrganization(orgId, adminSql!);
+    const db = getDb();
+    const instanceName = buildEvolutionInstanceName(orgId);
+    const instanceId = `uuid_${orgId}`;
+    await insertEvolutionCredentials({
+      organizationId: orgId, instanceName, instanceId,
+      status: "connected", token: "test-token", webhookSecret: "test-secret",
+    });
+    const phone = "59170000101";
+    await db.insert(schema.contact).values({
+      id: `ct_${orgId}_manual`, organizationId: orgId,
+      channel: "whatsapp", waIdentity: phone, phone, name: "Nombre humano", nameSource: "manual",
+    });
+
+    const mock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/instance/fetchInstances") {
+        return Response.json([{ name: instanceName, id: instanceId, connectionStatus: "open" }]);
+      }
+      if (url.pathname === `/chat/findContacts/${instanceName}`) {
+        return Response.json([
+          { remoteJid: `${phone}@s.whatsapp.net`, pushName: "No pisar" },
+          { remoteJid: "59170000102@s.whatsapp.net", pushName: "Nuevo perfil" },
+        ]);
+      }
+      throw new Error("Solicitud remota no simulada");
+    });
+    vi.stubGlobal("fetch", mock);
+    expect(await syncEvolutionContactsForOrg(orgId)).toEqual({ created: 1, updated: 0, skipped: 1, errors: 0 });
+    expect(await syncEvolutionContactsForOrg(orgId)).toEqual({ created: 0, updated: 0, skipped: 2, errors: 0 });
+    const rows = await db.select().from(schema.contact).where(eq(schema.contact.organizationId, orgId));
+    expect(rows).toHaveLength(2);
+    expect(rows.find((r) => r.phone === phone)).toMatchObject({ name: "Nombre humano", nameSource: "manual" });
+    expect(await db.select().from(schema.conversation).where(eq(schema.conversation.organizationId, orgId))).toHaveLength(0);
+    expect(mock).toHaveBeenCalledTimes(6);
+  });
+
   it("persiste evento durablemente en webhook_event, deduplica por huella y procesa contacto, conversación y mensaje", async () => {
     const sqlClient = adminSql!;
     const db = getDb();
