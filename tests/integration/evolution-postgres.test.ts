@@ -177,6 +177,7 @@ beforeAll(async () => {
   process.env.META_WEBHOOK_VERIFY_TOKEN = "integracion-meta-verify-token";
   process.env.EVOLUTION = "on";
   process.env.EVOLUTION_API_KEY = "evo-itg-global-key-no-real";
+  process.env.EVOLUTION_WEBHOOK_TOKEN = "evo-route-itg-no-real";
 
   adminSql = postgres(validatedUrl, {
     max: 1,

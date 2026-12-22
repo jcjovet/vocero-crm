@@ -252,6 +252,7 @@ beforeEach(() => {
   process.env.EVOLUTION = "on";
   process.env.EVOLUTION_API_URL = "https://evo.ejemplo.test";
   process.env.EVOLUTION_API_KEY = "evo-global-secret-key-999";
+  process.env.EVOLUTION_WEBHOOK_TOKEN = "evo-route-token-qa-123";
   state.session = {
     userId: "usr_1",
     organizationId: "org_alpha_001",
@@ -369,6 +370,41 @@ describe("gestión de instancias: exclusividad, concurrencia, fallos parciales y
       code: "provider_already_connected",
     });
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("Fase 6.2 — rechaza crear sin token de webhook antes de llamar a Evolution", async () => {
+    delete process.env.EVOLUTION_WEBHOOK_TOKEN;
+    await expect(createEvolutionInstanceForOrg("org_alpha_001")).rejects.toMatchObject({
+      status: 503,
+      code: "webhook_not_configured",
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(state.evoRows.size).toBe(0);
+  });
+
+  it("Fase 6.2 — registra webhook con el mismo secreto individual que persiste cifrado", async () => {
+    const orgId = "org_alpha_001";
+    const instanceName = buildEvolutionInstanceName(orgId);
+    fetchMock.mockResolvedValueOnce(Response.json({
+      instance: { instanceName, instanceId: "uuid-webhook-qa" },
+      hash: "inst-token-qa",
+      qrcode: { code: "qa" },
+    }, { status: 201 }));
+    const created = await createEvolutionInstanceForOrg(orgId);
+    const requestBody = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body));
+    const persisted = await getEvolutionCredentialsByOrg(orgId);
+    expect(persisted).not.toBeNull();
+    expect(requestBody.webhook).toMatchObject({
+      enabled: true,
+      byEvents: false,
+      base64: false,
+      url: "https://crm.ejemplo.test/api/webhooks/evolution/evo-route-token-qa-123",
+      headers: { "x-vocero-webhook-secret": persisted!.webhookSecret },
+      events: expect.arrayContaining(["CONNECTION_UPDATE", "MESSAGES_UPSERT", "MESSAGES_UPDATE"]),
+    });
+    expect(persisted!.webhookSecret).toMatch(/^[a-f0-9]{64}$/);
+    expect(JSON.stringify(created)).not.toContain(persisted!.webhookSecret);
+    expect(JSON.stringify(state.evoRows.get(orgId))).not.toContain(persisted!.webhookSecret);
   });
 
   it("serializa solicitudes concurrentes de creación sin duplicar llamadas a Evolution API", async () => {

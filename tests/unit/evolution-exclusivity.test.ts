@@ -247,6 +247,7 @@ beforeEach(() => {
   process.env.EVOLUTION = "on";
   process.env.EVOLUTION_API_URL = "https://evo.ejemplo.test";
   process.env.EVOLUTION_API_KEY = "evo-global-secret-key-no-exponer";
+  process.env.EVOLUTION_WEBHOOK_TOKEN = "evo-route-test-exclusivity";
   state.metaRows.clear();
   state.evoRows.clear();
   state.pauseAfterLockMs = 0;

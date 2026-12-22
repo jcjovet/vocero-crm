@@ -22,6 +22,7 @@ import {
   type EvolutionStatus,
 } from "./credentials";
 import { acquireOrgLockInTx } from "./tx-lock";
+import { buildEvolutionWebhookConfig } from "./webhook-auth";
 
 /**
  * 076 — Gestión de instancias de Evolution API v2 por organización.
@@ -306,13 +307,41 @@ export async function createEvolutionInstanceForOrg(
     const instanceName = buildEvolutionInstanceName(organizationId);
     const webhookSecret = generateEvolutionWebhookSecret();
 
+    // 076 Fase 6.2: configurar el webhook al crear la instancia, antes de
+    // entregar el QR. Sin token de ruta no se puede recibir ningún evento.
+    // La credencial se persiste antes de devolver el QR al usuario; un evento
+    // prematuro nunca atraviesa la autenticación por secreto individual.
+    const webhookToken = process.env.EVOLUTION_WEBHOOK_TOKEN?.trim();
+    if (!webhookToken) {
+      throw new EvolutionServiceError(
+        503,
+        "webhook_not_configured",
+        "Configura EVOLUTION_WEBHOOK_TOKEN en el servidor antes de conectar WhatsApp"
+      );
+    }
+    let webhook: ReturnType<typeof buildEvolutionWebhookConfig>;
+    try {
+      const appBaseUrl = getEnv().APP_BASE_URL;
+      const url = new URL(appBaseUrl);
+      if (url.username || url.password || url.search || url.hash) {
+        throw new Error("URL no permitida");
+      }
+      webhook = buildEvolutionWebhookConfig({ appBaseUrl, webhookToken, webhookSecret });
+    } catch {
+      throw new EvolutionServiceError(
+        503,
+        "webhook_not_configured",
+        "APP_BASE_URL no es válida para el webhook de Evolution"
+      );
+    }
+
     let remote;
     try {
-      // En Fase 2 no se registra webhook contra una ruta pública inexistente.
       // La llamada remota corre FUERA de toda transacción de PostgreSQL.
       remote = await createInstance({
         instanceName,
         number: input.phoneNumber,
+        webhook,
       });
     } catch (err) {
       // Re-evaluación no destructiva en Postgres: otro proceso pudo haber
