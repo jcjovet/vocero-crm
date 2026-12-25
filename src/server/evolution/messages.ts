@@ -104,7 +104,11 @@ const base64MediaResponseSchema = z
     base64: z.string().min(1),
     mimetype: z.string().nullish(),
     fileName: z.string().nullish(),
-    size: z.number().nonnegative().nullish(),
+    // QA 6.5: v2.3.7 devuelve también metadatos { fileLength, height, width }.
+    // El objeto es informativo: el límite se comprueba por longitud del base64
+    // y por bytes reales decodificados, nunca por metadatos remotos no fiables.
+    // Conservamos el rechazo anticipado cuando size es un número excesivo.
+    size: z.union([z.number().nonnegative(), z.object({}).passthrough()]).nullish(),
   })
   .passthrough();
 

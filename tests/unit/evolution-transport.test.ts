@@ -753,6 +753,7 @@ vi.mock("@/server/bot/auth", () => ({
 
 import { buildEvolutionInstanceName } from "@/server/evolution/instances";
 import { processEvolutionWebhookPayload } from "@/server/evolution/ingest";
+import { downloadEvolutionMediaBase64 } from "@/server/evolution/messages";
 import {
   extractEvolutionRawKeyId,
   resolveEvolutionRecipient,
@@ -1359,11 +1360,15 @@ describe("C. Fase 4 — Multimedia saliente, descarga segura y protección viewO
     const fetchMock = vi.fn().mockResolvedValueOnce(
       new Response(
         JSON.stringify({
-          base64: `data:image/jpeg;base64,${b64Payload}`,
+          mediaType: "imageMessage",
+          base64: b64Payload,
           mimetype: "image/jpeg",
           fileName: "foto.jpg",
+          caption: "Prueba QA 6.5-A01",
+          size: { fileLength: { low: jpgReal.length, high: 0, unsigned: true }, height: 320, width: 240 },
+          buffer: null,
         }),
-        { status: 200 }
+        { status: 201 }
       )
     );
     vi.stubGlobal("fetch", fetchMock);
@@ -1379,10 +1384,79 @@ describe("C. Fase 4 — Multimedia saliente, descarga segura y protección viewO
     // Descarga legítima
     const downloaded = await ensureAssetAvailable("org_evo", "ma_ok");
     expect(downloaded?.fetchStatus).toBe("available");
+    expect(downloaded?.fileSize).toBe(jpgReal.length);
     expect(h.storedFiles.get("org_evo/ma_ok")).toEqual(jpgReal);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock.mock.calls[0]![0]).toContain("/chat/getBase64FromMediaMessage/");
     expect(fetchMock.mock.calls[0]![0]).not.toContain("169.254.169.254");
+  });
+});
+
+describe("C.1 QA 6.5 — Contrato de descarga real Evolution v2.3.7", () => {
+  const jpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]);
+  const fixture = {
+    mediaType: "imageMessage",
+    mimetype: "image/jpeg",
+    fileName: "qa.jpg",
+    base64: jpg.toString("base64"),
+    size: { fileLength: { low: jpg.length, high: 0, unsigned: true }, height: 20, width: 30 },
+    buffer: null,
+  };
+  const input = {
+    instanceName: "vocero_qa_media",
+    key: { id: "QA_IMG", fromMe: false },
+    maxBytes: jpg.length,
+  };
+
+  function mockResponse(response: Record<string, unknown>) {
+    const mock = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify(response), { status: 201 })
+    );
+    vi.stubGlobal("fetch", mock);
+    return mock;
+  }
+
+  it("acepta size estructurado y calcula fileSize a partir de los bytes reales", async () => {
+    const mock = mockResponse(fixture);
+    expect(await downloadEvolutionMediaBase64(input)).toMatchObject({
+      data: jpg, fileSize: jpg.length, mimeType: "image/jpeg", fileName: "qa.jpg",
+    });
+    expect(mock).toHaveBeenCalledTimes(1);
+  });
+
+  it("conserva compatibilidad con size numérico y prefijo data URL", async () => {
+    mockResponse({ ...fixture, size: jpg.length, base64: `data:image/jpeg;base64,${fixture.base64}` });
+    expect(await downloadEvolutionMediaBase64(input)).toMatchObject({ data: jpg, fileSize: jpg.length });
+  });
+
+  it("rechaza size numérico superior al límite", async () => {
+    mockResponse({ ...fixture, size: jpg.length + 1 });
+    await expect(downloadEvolutionMediaBase64(input)).rejects.toMatchObject({ status: 413 });
+  });
+
+  it("no permite que size estructurado engañoso evada el límite de bytes reales", async () => {
+    mockResponse({ ...fixture, size: { fileLength: { low: 1, high: 0, unsigned: true } } });
+    await expect(downloadEvolutionMediaBase64({ ...input, maxBytes: jpg.length - 1 }))
+      .rejects.toMatchObject({ status: 413 });
+  });
+
+  it("rechaza base64 ausente o inválido aun con size estructurado", async () => {
+    mockResponse({ ...fixture, base64: "" });
+    await expect(downloadEvolutionMediaBase64(input)).rejects.toMatchObject({ code: "invalid_response" });
+    mockResponse({ ...fixture, base64: "!!!!" });
+    await expect(downloadEvolutionMediaBase64(input)).rejects.toMatchObject({ code: "invalid_response" });
+  });
+
+  it("conserva bloqueo MIME prohibido y formato binario falso", async () => {
+    mockResponse({ ...fixture, mimetype: "image/svg+xml" });
+    await expect(downloadEvolutionMediaBase64(input)).rejects.toMatchObject({ status: 415 });
+    mockResponse({ ...fixture, base64: Buffer.from("notJPEG!").toString("base64") });
+    await expect(downloadEvolutionMediaBase64(input)).rejects.toMatchObject({ status: 415 });
+  });
+
+  it("no acepta error explícito aunque el base64 tenga contenido", async () => {
+    mockResponse({ ...fixture, error: true });
+    await expect(downloadEvolutionMediaBase64(input)).rejects.toMatchObject({ code: "http_error" });
   });
 });
 
