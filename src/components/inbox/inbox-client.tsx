@@ -13,7 +13,7 @@ import type {
   QuotedMessageDto,
 } from "@/lib/types";
 import { CHANNEL_LABEL, type Channel } from "@/lib/channels";
-import { parseSendFailure, type SendFailureDetails } from "@/lib/send-idempotency";
+import { describeDeliveryCheck, parseSendFailure, type SendFailureDetails } from "@/lib/send-idempotency";
 import { canalReacciona, MOTIVO_VENTANA_CERRADA, type ReaccionDto } from "@/lib/reacciones";
 import { ChannelBadge } from "@/components/channel-badge";
 import { useEvents } from "@/components/use-events";
@@ -135,10 +135,21 @@ export function InboxClient({
     const res = await fetch(
       `/api/conversations/${conversationId}/messages`
     ).catch(() => null);
-    if (!res?.ok) return;
-    const data = (await res.json()) as { messages: MessageDto[] };
+    if (!res?.ok) return null;
+    const data = (await res.json().catch(() => null)) as { messages: MessageDto[] } | null;
+    if (!data || !Array.isArray(data.messages)) return null;
     if (selectedIdRef.current === conversationId) setMessages(data.messages);
+    return data.messages;
   }, []);
+
+  // Consulta de solo lectura: nunca vuelve a enviar un mensaje incierto.
+  const checkDeliveryStatus = useCallback(async (messageId: string | null) => {
+    const conversationId = selectedIdRef.current;
+    if (!conversationId) return describeDeliveryCheck(null, messageId);
+    const messages = await refetchMessages(conversationId);
+    void refetchConversations();
+    return describeDeliveryCheck(messages, messageId);
+  }, [refetchMessages, refetchConversations]);
 
   const refetchNotas = useCallback(async (conversationId: string) => {
     const res = await fetch(`/api/conversations/${conversationId}/notes`).catch(() => null);
@@ -611,6 +622,7 @@ export function InboxClient({
               key={selected.id}
               conversation={selected}
               onSend={sendText}
+              onCheckDeliveryStatus={checkDeliveryStatus}
               replyTo={replyTo?.conversationId === selected.id ? replyTo : null}
               onReplyChange={setReplyTo}
               draft={draft?.conversationId === selected.id ? draft : null}
@@ -641,12 +653,7 @@ export function InboxClient({
                 messages={thread}
                 notas={notas}
                 eventos={eventos}
-                onCheckDeliveryStatus={() => {
-                  if (selectedIdRef.current) {
-                    void refetchMessages(selectedIdRef.current);
-                    void refetchConversations();
-                  }
-                }}
+                onCheckDeliveryStatus={checkDeliveryStatus}
                 onBorrarNota={async (n) => {
                   if (!window.confirm("¿Borrar esta nota interna?")) return;
                   const res = await fetch(`/api/conversations/${n.conversationId}/notes/${n.id}`, {

@@ -416,7 +416,7 @@ export function MessageThread({
   /** 072 — Por qué no se puede reaccionar ahora (ventana cerrada), o null. */
   reaccionBloqueada?: string | null;
   /** 076 (Fase 5) — Refresca el hilo desde servidor para conciliar envíos inciertos. */
-  onCheckDeliveryStatus?: () => void;
+  onCheckDeliveryStatus?: (messageId: string) => Promise<string>;
 }) {
   const scrollRef = useRef<HTMLDivElement>(null);
   // 045 — El hilo se queda abajo mientras crece (una foto o un audio que
@@ -427,6 +427,20 @@ export function MessageThread({
   // 059 · D6 — El mensaje cuyo menú (mantener presionado) está abierto.
   const [menuDe, setMenuDe] = useState<MessageDto | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [checkingDelivery, setCheckingDelivery] = useState<string | null>(null);
+
+  async function checkDelivery(messageId: string) {
+    if (!onCheckDeliveryStatus || checkingDelivery) return;
+    setCheckingDelivery(messageId);
+    setNotice(null);
+    try {
+      setNotice(await onCheckDeliveryStatus(messageId));
+    } catch {
+      setNotice("No se pudo consultar el estado. No se ha reenviado el mensaje.");
+    } finally {
+      setCheckingDelivery(null);
+    }
+  }
   const [resaltado, setResaltado] = useState<string | null>(null);
   const resaltadoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -707,11 +721,12 @@ export function MessageThread({
                     {onCheckDeliveryStatus && (
                       <button
                         type="button"
-                        onClick={onCheckDeliveryStatus}
-                        className="inline-flex items-center gap-1 rounded border border-warning-soft bg-background px-2 py-0.5 text-[11px] font-medium text-foreground hover:bg-subtle"
+                        onClick={() => void checkDelivery(m.id)}
+                        disabled={checkingDelivery !== null}
+                        className="inline-flex items-center gap-1 rounded border border-warning-soft bg-background px-2 py-0.5 text-[11px] font-medium text-foreground hover:bg-subtle disabled:opacity-50"
                       >
                         <RefreshCw className="h-3 w-3" strokeWidth={1.8} />
-                        Verificar estado
+                        {checkingDelivery === m.id ? "Consultando…" : "Verificar estado"}
                       </button>
                     )}
                   </div>

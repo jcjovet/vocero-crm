@@ -160,7 +160,7 @@ export function WhatsappWizard({
                     id: "evolution",
                     title: "Evolution API (Código QR)",
                     desc: "Conexión directa escaneando QR sin plantillas ni límite de 24 h.",
-                    active: Boolean(evolutionConnection),
+                    active: evolutionConnection?.status === "connected",
                   },
                 ] as const
               ).map((opt) => {
@@ -182,6 +182,15 @@ export function WhatsappWizard({
                     <div className="flex w-full items-center justify-between gap-2">
                       <span className="text-sm font-semibold">{opt.title}</span>
                       {opt.active && <Badge variant="success">Conectado</Badge>}
+                      {opt.id === "evolution" && evolutionConnection && !opt.active && (
+                        <Badge variant="warning">
+                          {evolutionConnection.status === "reconnect_required"
+                            ? "Requiere reconexión"
+                            : evolutionConnection.status === "connecting"
+                              ? "Conexión pendiente"
+                              : "Desconectado"}
+                        </Badge>
+                      )}
                     </div>
                     <span className="text-xs text-muted-foreground">{opt.desc}</span>
                   </button>

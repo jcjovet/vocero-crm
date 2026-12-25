@@ -77,7 +77,9 @@ const sendKeySchema = z
 const sendResponseSchema = z
   .object({
     error: z.boolean().nullish(),
-    message: z.string().nullish(),
+    // 076 QA real: Evolution devuelve "message" como objeto (p. ej.
+    // { conversation: "..." }) o texto. No interviene en la confirmación:
+    // passthrough lo admite sin interpretar ni registrar su contenido.
     status: z.union([z.string(), z.number()]).nullish(),
     key: sendKeySchema.nullish(),
     data: z

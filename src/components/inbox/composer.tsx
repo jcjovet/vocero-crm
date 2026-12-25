@@ -57,6 +57,7 @@ export function Composer({
   conversation,
   onSend,
   onSent,
+  onCheckDeliveryStatus,
   replyTo = null,
   onReplyChange,
   children,
@@ -75,6 +76,7 @@ export function Composer({
     idempotencyKey?: string
   ) => Promise<string | SendFailureDetails | null>;
   onSent: () => void;
+  onCheckDeliveryStatus?: (messageId: string | null) => Promise<string>;
   /** 039: el mensaje al que se está respondiendo citando, si hay. */
   replyTo?: MessageDto | null;
   onReplyChange?: (m: MessageDto | null) => void;
@@ -92,6 +94,8 @@ export function Composer({
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [uncertainNotice, setUncertainNotice] = useState<string | null>(null);
+  const [deliveryCheckNotice, setDeliveryCheckNotice] = useState<string | null>(null);
+  const [checkingDelivery, setCheckingDelivery] = useState(false);
   const [templates, setTemplates] = useState<TemplateDto[]>([]);
   const [file, setFile] = useState<File | null>(null);
   const [filePreview, setFilePreview] = useState<string | null>(null);
@@ -902,11 +906,30 @@ export function Composer({
           <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
-              onClick={() => onSent()}
-              className="inline-flex items-center gap-1 rounded border border-warning-soft bg-background px-2 py-1 text-[11px] font-medium text-foreground hover:bg-subtle"
+              disabled={checkingDelivery}
+              onClick={async () => {
+                if (checkingDelivery) return;
+                setCheckingDelivery(true);
+                setDeliveryCheckNotice(null);
+                try {
+                  const intent = [textIntentRef.current, mediaIntentRef.current, voiceIntentRef.current]
+                    .find((item) => item?.uncertain);
+                  if (onCheckDeliveryStatus) {
+                    setDeliveryCheckNotice(await onCheckDeliveryStatus(intent?.messageId ?? null));
+                  } else {
+                    onSent();
+                    setDeliveryCheckNotice("Se solicitó la actualización del hilo. Verifica en WhatsApp.");
+                  }
+                } catch {
+                  setDeliveryCheckNotice("No se pudo consultar el estado. No se ha reenviado el mensaje.");
+                } finally {
+                  setCheckingDelivery(false);
+                }
+              }}
+              className="inline-flex items-center gap-1 rounded border border-warning-soft bg-background px-2 py-1 text-[11px] font-medium text-foreground hover:bg-subtle disabled:opacity-50"
             >
               <RefreshCw className="h-3 w-3" />
-              Verificar estado
+              {checkingDelivery ? "Consultando…" : "Verificar estado"}
             </button>
             <button
               type="button"
@@ -918,12 +941,16 @@ export function Composer({
                 if (voiceIntentRef.current) voiceIntentRef.current = { ...voiceIntentRef.current, uncertain: false };
                 uncertainRef.current = false;
                 setUncertainNotice(null);
+                setDeliveryCheckNotice(null);
               }}
               className="rounded px-2 py-1 text-[11px] font-medium hover:bg-warning-soft"
             >
               Ya lo verifiqué
             </button>
           </div>
+          {deliveryCheckNotice && (
+            <p role="status" className="w-full">{deliveryCheckNotice}</p>
+          )}
         </div>
       )}
 

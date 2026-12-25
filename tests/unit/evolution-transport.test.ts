@@ -986,6 +986,9 @@ describe("B. Fase 4 — Envío de texto, destinatarios, errores y resultado inci
       new Response(
         JSON.stringify({
           key: { id: "EVO_KEY_1", remoteJid: "525512345678@s.whatsapp.net", fromMe: true },
+          message: { conversation: "Hola desde Fase 4" },
+          messageType: "conversation",
+          messageTimestamp: 1798176624,
           status: "PENDING",
         }),
         { status: 201 }
@@ -1013,6 +1016,18 @@ describe("B. Fase 4 — Envío de texto, destinatarios, errores y resultado inci
     expect(saved.waMessageId).toBe(evolutionScopedMessageId("org_evo", "EVO_KEY_1"));
     expect(saved.status).toBe("pending");
     expect(saved.origin).toBe("operator");
+
+    // QA real: el ID de la respuesta debe servir para aplicar los ACK sin reenviar.
+    for (const status of ["DELIVERY_ACK", "READ", "DELIVERY_ACK"]) {
+      await processEvolutionWebhookPayload({
+        event: "messages.update",
+        instance: buildEvolutionInstanceName("org_evo"),
+        data: { key: { id: "EVO_KEY_1", remoteJid: "525512345678@s.whatsapp.net" }, update: { status } },
+      });
+    }
+    expect(h.messages.get(messageId)?.status).toBe("read");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect([...h.messages.values()].filter((m) => m.conversationId === "cv_1")).toHaveLength(1);
   });
 
   it("rechaza LID no resoluble, contacto ambiguo e identidad inválida sin convertir LID en teléfono", async () => {
@@ -1079,6 +1094,17 @@ describe("B. Fase 4 — Envío de texto, destinatarios, errores y resultado inci
     expect(errMalformed.messageId).toBeTruthy();
     expect(h.messages.get(errMalformed.messageId)?.status).toBe("failed");
     expect(mockMalformed).toHaveBeenCalledTimes(1);
+
+    // Aun con ID, un error explícito nunca se interpreta como éxito.
+    const explicitError = vi.fn().mockResolvedValueOnce(new Response(JSON.stringify({
+      error: true, key: { id: "ERROR_KEY" }, message: { conversation: "ejemplo" },
+    }), { status: 201 }));
+    vi.stubGlobal("fetch", explicitError);
+    const explicitResult = await sendText({
+      organizationId: "org_evo", conversationId: "cv_err", text: "Error explícito",
+    }).catch((e) => e);
+    expect(explicitResult.uncertain).toBe(true);
+    expect(explicitError).toHaveBeenCalledTimes(1);
 
     // 2) Timeout / caída red -> resultado incierto, guarda failed y jamás reintenta ni filtra secretos
     const mockTimeout = vi.fn().mockRejectedValueOnce(new Error("socket hang up"));
@@ -1623,7 +1649,7 @@ describe("E. Fase 4 — Compatibilidad Meta, citas, reacciones, reenvío, bot AP
         body: init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {},
       });
       return new Response(
-        JSON.stringify({ key: { id: `OUT_EVO_${calls.length}` }, ok: true }),
+        JSON.stringify({ key: { id: `OUT_EVO_${calls.length}` }, message: { conversation: "resultado de ejemplo" }, ok: true }),
         { status: 200 }
       );
     });

@@ -12,6 +12,7 @@ import {
 } from "@/lib/evolution-ui";
 import {
   createIdempotencyKey,
+  describeDeliveryCheck,
   parseSendFailure,
   resolveIntentIdempotencyKey,
 } from "@/lib/send-idempotency";
@@ -855,6 +856,19 @@ describe("C. Fase 5 — Renderizado SSR, estados visuales, compositor e invarian
     expect(htmlOnSelector).toContain("Meta WhatsApp Cloud API");
     expect(htmlOnSelector).toContain("Evolution API (Código QR)");
 
+    const htmlWaiting = renderToStaticMarkup(createElement(WhatsappWizard, {
+      initialSnapshot: {
+        connection: null, evolutionAvailable: true, canManage: true,
+        selectedProvider: "evolution",
+        evolution: {
+          instanceName: "vocero_org_a", phoneNumber: null, profileName: null,
+          status: "connecting", createdAt: "2026-12-01T10:00:00.000Z",
+        },
+      },
+    }));
+    expect(htmlWaiting).toContain("Conexión pendiente");
+    expect(htmlWaiting).not.toContain(">Conectado</span>");
+
     const htmlConflict = renderToStaticMarkup(
       createElement(WhatsappWizard, {
         initialSnapshot: {
@@ -1073,11 +1087,15 @@ describe("C. Fase 5 — Renderizado SSR, estados visuales, compositor e invarian
       createElement(MessageThread, {
         messages: [uncertainMsg],
         contactName: "Cliente UI",
-        onCheckDeliveryStatus: () => {},
+        onCheckDeliveryStatus: async () => "Estado consultado.",
       })
     );
     expect(htmlThread).toContain("Envío sin confirmar.");
     expect(htmlThread).toContain("Verificar estado");
+    expect(describeDeliveryCheck([uncertainMsg], uncertainMsg.id)).toContain("sigue sin confirmar");
+    expect(describeDeliveryCheck([{ ...uncertainMsg, deliveryUncertainty: false, status: "delivered" }], uncertainMsg.id)).toBe("Estado registrado: Entregado.");
+    expect(describeDeliveryCheck([{ ...uncertainMsg, id: "ajeno", deliveryUncertainty: false, status: "delivered" }], uncertainMsg.id)).toContain("No hay confirmación local");
+    expect(describeDeliveryCheck(null, uncertainMsg.id)).toContain("No se pudo consultar");
 
     const htmlStartEvo = renderToStaticMarkup(
       createElement(StartConversation, {

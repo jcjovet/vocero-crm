@@ -3,6 +3,27 @@
  * inciertos (`uncertain_outcome`) en la interfaz de envío.
  */
 
+import type { MessageDto } from "@/lib/types";
+
+/** Solo describe el estado persistido del mensaje exacto; no envía ni infiere entrega. */
+export function describeDeliveryCheck(
+  messages: readonly Pick<MessageDto, "id" | "status" | "deliveryUncertainty">[] | null,
+  messageId: string | null
+): string {
+  if (!messages) return "No se pudo consultar el estado. Intenta actualizar más tarde, sin reenviar.";
+  const message = messageId ? messages.find((m) => m.id === messageId) : undefined;
+  if (!message) return "No hay confirmación local para este mensaje. Verifica en WhatsApp antes de reenviar.";
+  if (message.deliveryUncertainty) return "El envío sigue sin confirmar en Vocero. Verifica en WhatsApp; no se ha reenviado.";
+  const labels: Record<MessageDto["status"], string> = {
+    pending: "Pendiente de confirmación.",
+    sent: "Enviado.",
+    delivered: "Entregado.",
+    read: "Leído.",
+    failed: "Fallido según el estado guardado.",
+  };
+  return `Estado registrado: ${labels[message.status]}`;
+}
+
 export type SendFailureDetails = {
   code: string | null;
   message: string;
