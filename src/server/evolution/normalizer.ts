@@ -368,7 +368,10 @@ export function normalizeEvolutionMessagesUpsert(
       continue;
     }
 
-    const replyToKeyId = extractReplyToKeyId(unwrapped);
+    // Preferir la referencia interna de Baileys; Evolution v2.3.7 también
+    // expone contextInfo al nivel del registro. Sólo stanzaId identifica la cita.
+    const replyToKeyId =
+      extractReplyToKeyId(unwrapped) ?? nonEmpty(asRecord(item.contextInfo)?.stanzaId);
 
     // 1. Edición dentro de messages.upsert (editedMessage o protocolMessage type=14)
     const editedBlock = asRecord(unwrapped.editedMessage);
