@@ -510,6 +510,11 @@ function sanitizeMessageItem(raw: unknown): Record<string, unknown> | null {
   const tsAlt = sanitizeTimestampValue(rec.timestamp);
   if (tsAlt !== undefined) out.timestamp = tsAlt;
 
+  // QA 6.5.2: Evolution v2.3.7 también presenta contextInfo en el registro,
+  // fuera de message. Conservar exclusivamente stanzaId, nunca el citado crudo.
+  const context = sanitizeContextInfo(rec.contextInfo);
+  if (context) out.contextInfo = context;
+
   if (rec.message !== undefined) {
     const sanitizedMsg = sanitizeMessageTree(rec.message);
     if (sanitizedMsg) out.message = sanitizedMsg;
