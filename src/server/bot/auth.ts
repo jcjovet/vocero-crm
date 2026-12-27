@@ -1,3 +1,4 @@
+import { hasEvolutionQaScope } from "@/server/evolution/qa-scope";
 import { timingSafeEqual } from "node:crypto";
 import { getDb, schema } from "@/lib/db";
 import { apiError } from "@/lib/api";
@@ -66,6 +67,13 @@ export function requireBotKey(req: Request): Response | null {
     return fails.allowed
       ? apiError(401, "unauthorized", "No autorizado")
       : apiError(429, "rate_limited", "Demasiados intentos fallidos");
+  }
+  // QA de texto: bloquear extras aunque se use correctamente la llave.
+  if (hasEvolutionQaScope() && !new Set([
+    "/api/bot/context", "/api/bot/profile", "/api/bot/llm/chat/completions",
+    "/api/bot/llm/models", "/api/bot/messages", "/api/bot/handoff", "/api/bot/typing",
+  ]).has(new URL(req.url).pathname)) {
+    return apiError(403, "qa_scope", "Operación no autorizada para este QA");
   }
   // «Quién responde»: la única huella que deja el cerebro externo en el CRM.
   // Se marca al autenticar, antes del presupuesto: un cerebro frenado por 429

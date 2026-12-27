@@ -1,3 +1,6 @@
+import { resolveEvolutionRecipient } from "@/server/evolution/jid";
+import { hasEvolutionQaScope, matchesEvolutionQaScope, readEvolutionQaScope } from "@/server/evolution/qa-scope";
+import { inspectEvolutionAiGate } from "@/server/evolution/ai-guard";
 import { and, eq } from "drizzle-orm";
 import { getDb, schema } from "@/lib/db";
 import { apiError } from "@/lib/api";
@@ -103,6 +106,16 @@ export async function GET(req: Request) {
     return apiError(404, "not_found", "Conversación no encontrada");
   }
 
+  const gate = conversation.isTest || !hasEvolutionQaScope() ? null : await inspectEvolutionAiGate(organizationId, {
+    requireConnected: true, conversationId: conversation.id,
+  });
+  if (gate && !gate.allowed) return apiError(409, "ai_paused", gate.message);
+  if (gate?.allowed && gate.hasEvolution) {
+    const resolved = resolveEvolutionRecipient(contact);
+    if (!resolved.ok || resolved.number !== gate.qaRecipient ||
+        !matchesEvolutionQaScope(readEvolutionQaScope(), { conversation, contact, recipient: resolved.number }))
+      return apiError(409, "ai_paused", "Contexto fuera del alcance QA");
+  }
   const [leadRows, booking, anuncio, waProviderKind] = await Promise.all([
     db
       .select({ lead: schema.lead, stage: schema.pipelineStage })
@@ -143,6 +156,8 @@ export async function GET(req: Request) {
     },
     conversation: {
       id: conversation.id,
+      isTest: conversation.isTest,
+      evolutionQaRecipient: gate?.allowed ? gate.qaRecipient ?? null : null,
       // Una sola verdad para el bot: si hay handoff, la IA está apagada
       // aunque el flag siga en true.
       aiEnabled: conversation.aiEnabled && !conversation.handoffAt,

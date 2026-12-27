@@ -49,7 +49,7 @@ export async function despacharAlCerebro(
     // 076 (Fase 4 / 4.1): compuerta centralizada incluso con EVOLUTION=off;
     // mantiene IA automática deshabilitada salvo EVOLUTION_AI_ENABLED=on y sesión connected.
     const evoGate = await inspectEvolutionAiGate(organizationId, {
-      requireConnected: true,
+      requireConnected: true, conversationId,
     });
     if (!evoGate.allowed) return;
 

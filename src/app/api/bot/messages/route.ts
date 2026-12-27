@@ -120,7 +120,7 @@ export async function POST(req: Request) {
   }
 
   try {
-    await assertEvolutionAiAllowed(organizationId, { requireConnected: true });
+    await assertEvolutionAiAllowed(organizationId, { requireConnected: true, conversationId: body.data.conversationId });
     const result = await sendText({
       conversationId: body.data.conversationId,
       organizationId,

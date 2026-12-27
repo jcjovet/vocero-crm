@@ -324,6 +324,10 @@ describe("Integración PostgreSQL real — Fase 4 Transporte saliente y multimed
     });
     vi.stubGlobal("fetch", fetchRace);
 
+    await db.insert(schema.agentProfile).values({ id:"ap_"+orgId, organizationId:orgId, enabled:true })
+      .onConflictDoUpdate({target:schema.agentProfile.organizationId,set:{enabled:true}});
+    Object.assign(process.env, { EVOLUTION_AI_QA_ORG_ID:orgId, EVOLUTION_AI_QA_CONVERSATION_ID:conv.id,
+      EVOLUTION_AI_QA_CONTACT_ID:conv.contactId, EVOLUTION_AI_QA_RECIPIENT:"525511112222" });
     const prevEvolutionAi = process.env.EVOLUTION_AI_ENABLED;
     process.env.EVOLUTION_AI_ENABLED = "on";
     let messageId: string;
@@ -335,6 +339,7 @@ describe("Integración PostgreSQL real — Fase 4 Transporte saliente y multimed
         aiGenerated: true,
       }));
     } finally {
+      for (const k of ["ORG_ID","CONVERSATION_ID","CONTACT_ID","RECIPIENT"]) delete process.env["EVOLUTION_AI_QA_"+k];
       if (prevEvolutionAi === undefined) delete process.env.EVOLUTION_AI_ENABLED;
       else process.env.EVOLUTION_AI_ENABLED = prevEvolutionAi;
     }

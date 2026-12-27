@@ -1,3 +1,4 @@
+import { inspectEvolutionAiGate } from "@/server/evolution/ai-guard";
 import { and, eq } from "drizzle-orm";
 import { getDb, schema } from "@/lib/db";
 import { leerConfigDespacho } from "@/server/brains/config";
@@ -192,6 +193,12 @@ async function procesar(fila: FilaDespacho): Promise<void> {
     return;
   }
 
+  if (!conv.isTest && !(await inspectEvolutionAiGate(fila.organizationId, {
+    requireConnected: true, conversationId: fila.conversationId,
+  })).allowed) {
+    await descartarDespacho(fila, "fuera de alcance QA");
+    return;
+  }
   const evento = await construirEvento(fila);
   if (!evento) {
     await descartarDespacho(fila, "la conversación ya no existe");
@@ -210,6 +217,12 @@ async function procesar(fila: FilaDespacho): Promise<void> {
     return;
   }
 
+  if (!conv.isTest && !(await inspectEvolutionAiGate(fila.organizationId, {
+    requireConnected: true, conversationId: fila.conversationId,
+  })).allowed) {
+    await descartarDespacho(fila, "fuera de alcance QA antes de entregar");
+    return;
+  }
   const resultado = await entregar(evento, config);
   // El lease pudo vencer mientras se esperaba al cerebro y otro pudo retomar
   // la fila: si ya no es nuestra, lo que hagamos aquí pisaría su trabajo.
@@ -251,5 +264,7 @@ async function procesar(fila: FilaDespacho): Promise<void> {
   const caduco = resultado.reintentable
     ? await reintentarOCaducar(fila, resultado.detalle)
     : await caducarAHumano(fila, resultado.detalle);
-  if (caduco) await pasarAHumano(fila.organizationId, fila.conversationId);
+  if (caduco && (conv.isTest || (await inspectEvolutionAiGate(fila.organizationId, {
+    requireConnected: true, conversationId: fila.conversationId,
+  })).allowed)) await pasarAHumano(fila.organizationId, fila.conversationId);
 }

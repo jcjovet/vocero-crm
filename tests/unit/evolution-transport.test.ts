@@ -874,6 +874,12 @@ function seedContactAndConv(params: {
   return { ct, cv };
 }
 
+function authorizeQa(org: string, cv: string, ct: string, phone: string) {
+  Object.assign(process.env, { EVOLUTION_AI_QA_ORG_ID: org, EVOLUTION_AI_QA_CONVERSATION_ID: cv,
+    EVOLUTION_AI_QA_CONTACT_ID: ct, EVOLUTION_AI_QA_RECIPIENT: phone });
+  h.agentProfiles.set(org, { organizationId: org, enabled: true });
+}
+
 beforeAll(() => {
   process.env.APP_BASE_URL = "https://crm.ejemplo.test";
   process.env.DATABASE_URL = "postgresql://t:t@localhost:5432/t";
@@ -1472,6 +1478,7 @@ describe("D. Fase 4 — Consistencia de envíos, ecos fromMe y fallo Postgres po
       aiEnabled: true,
     });
 
+    authorizeQa("org_evo", "cv_echo", "ct_echo", "525511112222");
     // Caso 1: Envío IA termina primero -> luego llega webhook fromMe posterior (mismo keyId)
     const fetchOk1 = vi.fn().mockResolvedValueOnce(
       new Response(JSON.stringify({ key: { id: "AI_KEY_AFTER" } }), { status: 201 })
@@ -1808,6 +1815,7 @@ describe("E. Fase 4 — Compatibilidad Meta, citas, reacciones, reenvío, bot AP
     expect(botMsgBlocked.status).toBe(409);
 
     process.env.EVOLUTION_AI_ENABLED = "on";
+    authorizeQa("org_evo", "cv_1", "ct_1", "525512345678");
     const ctxRes = await botContextGet(
       new Request("https://crm.ejemplo.test/api/bot/context?conversationId=cv_1")
     );
@@ -1895,8 +1903,11 @@ describe("E. Fase 4 — Compatibilidad Meta, citas, reacciones, reenvío, bot AP
     await despacharAlCerebro("cv_ai", "org_evo", "msg_in");
     expect(h.dispatches).toHaveLength(0);
 
-    // EVOLUTION=on + EVOLUTION_AI_ENABLED=on + connected -> encola con mocks
+    // La sesión conectada sin alcance explícito no despacha.
     h.evoCreds.get("org_evo")!.status = "connected";
+    await despacharAlCerebro("cv_ai", "org_evo", "msg_in");
+    expect(h.dispatches).toHaveLength(0);
+    authorizeQa("org_evo", "cv_ai", "ct_ai", "525512345678");
     await despacharAlCerebro("cv_ai", "org_evo", "msg_in");
     expect(h.dispatches).toHaveLength(1);
     expect(h.dispatches[0]).toEqual({

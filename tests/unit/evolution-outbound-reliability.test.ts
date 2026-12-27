@@ -912,12 +912,12 @@ describe("C. Fase 4.1 — IA centralizada y protección estricta de pausas human
       })
     );
 
-    await sendText({
+    await expect(sendText({
       organizationId: "org_evo",
       conversationId: "cv_hp",
       text: "Eco IA con pausa previa",
       aiGenerated: true,
-    });
+    })).rejects.toMatchObject({code:"evolution_ai_disabled"});
     expect(conv.aiEnabled).toBe(false);
     expect(conv.handoffReason).toBe("cliente");
 
@@ -942,12 +942,12 @@ describe("C. Fase 4.1 — IA centralizada y protección estricta de pausas human
     conv2.handoffAt = oldTime;
     conv2.handoffReason = "manual_reply";
 
-    await sendText({
+    await expect(sendText({
       organizationId: "org_evo",
       conversationId: "cv_old_manual",
       text: "Eco IA con pausa previa",
       aiGenerated: true,
-    });
+    })).rejects.toMatchObject({code:"evolution_ai_disabled"});
     expect(conv2.aiEnabled).toBe(false);
     expect(conv2.handoffReason).toBe("manual_reply");
   });

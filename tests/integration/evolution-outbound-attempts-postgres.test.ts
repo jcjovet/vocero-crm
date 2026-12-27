@@ -618,12 +618,12 @@ describe("Integración PostgreSQL real — Fase 4.1 whatsapp_outbound_attempts",
       })
     );
 
-    await sendText({
+    await expect(sendText({
       organizationId: orgEvo,
       conversationId: conv.id,
       text: "IA cuando ya pausó humano",
       aiGenerated: true,
-    });
+    })).rejects.toMatchObject({code:"evolution_ai_disabled"});
 
     const [convPaused] = await db
       .select()

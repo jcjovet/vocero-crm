@@ -1,3 +1,4 @@
+import { resolveEvolutionRecipient } from "@/server/evolution/jid";
 import { and, desc, eq, isNotNull } from "drizzle-orm";
 import { z } from "zod";
 import { getDb, schema } from "@/lib/db";
@@ -65,10 +66,16 @@ export async function POST(req: Request) {
   }
 
   const aiGate = await inspectEvolutionAiGate(organizationId, {
-    requireConnected: true,
+    requireConnected: true, conversationId: conv.id,
   });
   if (!aiGate.allowed) {
     return Response.json({ ok: false, reason: aiGate.reason });
+  }
+
+  if (aiGate.hasEvolution) {
+    const resolved = resolveEvolutionRecipient(contact);
+    if (!resolved.ok || resolved.number !== aiGate.qaRecipient)
+      return Response.json({ ok: false, reason: "evolution_ai_disabled" });
   }
 
   const msgs = await db
@@ -105,6 +112,8 @@ export async function POST(req: Request) {
     throw err;
   }
 
+  if (aiGate.hasEvolution && connection.kind !== "evolution")
+    return Response.json({ ok: false, reason: "evolution_ai_disabled" });
   const transport = createWhatsAppTransport(connection);
   try {
     await transport.sendTyping({ contact, inboundWaMessageId: wamid });

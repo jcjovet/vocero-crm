@@ -245,9 +245,9 @@ async function leer(fila: FilaDespacho, ahora: Date) {
     conv?.channel === "whatsapp"
       ? await Promise.all([
           getEvolutionConnectionSummary(org),
-          inspectEvolutionAiGate(org, { requireConnected: true }),
+          inspectEvolutionAiGate(org, { requireConnected: true, conversationId: fila.conversationId }),
         ])
-      : [null, { allowed: true as const }];
+      : [null, await inspectEvolutionAiGate(org, { requireConnected: true, conversationId: fila.conversationId })];
   const agenteEncendido = perfil?.enabled === true && evoAiGate.allowed;
 
   const pendientes = conv ? await rafagaDe(org, conv.id, fila.messageIds ?? []) : [];

@@ -1,3 +1,4 @@
+import { matchesEvolutionQaScope, readEvolutionQaScope } from "@/server/evolution/qa-scope";
 import { and, eq, gte, inArray, ne } from "drizzle-orm";
 import { getDb, schema } from "@/lib/db";
 import { newId } from "@/lib/db/ids";
@@ -5,10 +6,7 @@ import { scoped } from "@/lib/db/tenant";
 import { graphRequest, MetaApiError, normalizeRecipient } from "@/lib/meta/client";
 import { type Destinatario, destinatarioMeta } from "@/lib/meta/destinatario";
 import { publish } from "@/server/events/bus";
-import {
-  assertEvolutionAiAllowed,
-  EvolutionAiDisabledError,
-} from "@/server/evolution/ai-guard";
+import { inspectEvolutionAiGate } from "@/server/evolution/ai-guard";
 import { EvolutionApiError } from "@/server/evolution/client";
 import { extractEvolutionRawKeyId, resolveEvolutionRecipient } from "@/server/evolution/jid";
 import { EvolutionUncertainOutcomeError } from "@/server/evolution/messages";
@@ -227,6 +225,12 @@ async function prepareSend(
     );
   }
 
+  const aiGate = aiGenerated ? await inspectEvolutionAiGate(organizationId, { requireConnected: true, conversationId }) : null;
+  if (aiGate && !aiGate.allowed) throw new SendError("evolution_ai_disabled", aiGate.message, { retryable: false });
+  if (aiGate?.hasEvolution && row.conversation.channel !== "whatsapp") {
+    throw new SendError("evolution_ai_disabled", "Fuera de alcance QA", { retryable: false });
+  }
+
   // 014: Instagram tiene su propio transporte, su propia ventana y NO tiene
   // plantillas. Se resuelve antes que las credenciales de WhatsApp para no
   // exigirle a una instancia de solo-Instagram un numero conectado.
@@ -382,21 +386,13 @@ async function prepareSend(
   }
 
   if (connection.kind === "evolution") {
-    if (aiGenerated) {
-      try {
-        await assertEvolutionAiAllowed(organizationId, { requireConnected: true });
-      } catch (err) {
-        if (err instanceof EvolutionAiDisabledError) {
-          throw new SendError("evolution_ai_disabled", err.message, {
-            retryable: false,
-          });
-        }
-        throw err;
-      }
-    }
     const evoTarget = resolveEvolutionRecipient(row.contact);
     if (!evoTarget.ok) {
       throw new SendError("meta_error", evoTarget.message);
+    }
+    if (aiGenerated && (!aiGate?.hasEvolution ||
+        !matchesEvolutionQaScope(readEvolutionQaScope(), { ...row, recipient: evoTarget.number }))) {
+      throw new SendError("evolution_ai_disabled", "Destinatario fuera de alcance QA", { retryable: false });
     }
     return {
       conversation: row.conversation,
@@ -408,6 +404,7 @@ async function prepareSend(
     };
   }
 
+  if (aiGate?.hasEvolution) throw new SendError("evolution_ai_disabled", "Proveedor distinto de Evolution QA", { retryable: false });
   const destinatario = destinatarioMeta(
     row.contact.phone ? normalizeRecipient(row.contact.phone) : null,
     row.contact.waUserId
@@ -1104,12 +1101,17 @@ export async function sendText(input: {
       text,
       aiGenerated: input.aiGenerated,
       cita,
-      performHttpSend: () =>
-        evolutionTransport.sendText({
-          contact: target.contact,
-          text,
-          quoted: toQuotedTarget(cita),
-        }),
+      performHttpSend: async () => {
+        if (input.aiGenerated) {
+          const gate = await inspectEvolutionAiGate(input.organizationId, {
+            requireConnected: true, conversationId: input.conversationId,
+          });
+          if (!gate.allowed || !gate.hasEvolution || gate.qaRecipient !== target.recipient) {
+            throw new SendError("evolution_ai_disabled", "Alcance QA revocado antes del envío", { retryable: false });
+          }
+        }
+        return evolutionTransport.sendText({ contact: target.contact, text, quoted: toQuotedTarget(cita) });
+      },
     });
   }
 
@@ -1212,6 +1214,9 @@ export async function sendMediaMessage(input: {
     input.organizationId,
     input.aiGenerated ?? false
   );
+  if (input.aiGenerated && target.whatsapp?.connection.kind === "evolution") {
+    throw new SendError("evolution_ai_disabled", "QA solo admite texto", { retryable: false });
+  }
   const whatsapp = target.whatsapp;
   const providerKind = whatsapp?.connection.kind ?? null;
   const sendCaps = capabilitiesForConnection(target.conversation.channel, providerKind);
@@ -1462,6 +1467,9 @@ export async function sendStructured(
     input.organizationId,
     input.aiGenerated ?? false
   );
+  if (input.aiGenerated && target.whatsapp?.connection.kind === "evolution") {
+    throw new SendError("evolution_ai_disabled", "QA solo admite texto", { retryable: false });
+  }
   // Ubicaciones y contactos son mensajes de WhatsApp: en los demás canales no
   // hay transporte de WhatsApp que usar.
   if (!target.whatsapp) {

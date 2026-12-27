@@ -1,3 +1,5 @@
+import { hasEvolutionQaScope } from "@/server/evolution/qa-scope";
+import { inspectEvolutionAiGate } from "@/server/evolution/ai-guard";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { getDb, schema } from "@/lib/db";
@@ -42,6 +44,7 @@ export async function POST(req: Request) {
     .select({
       id: schema.conversation.id,
       handoffAt: schema.conversation.handoffAt,
+      isTest: schema.conversation.isTest,
     })
     .from(schema.conversation)
     .where(
@@ -54,6 +57,10 @@ export async function POST(req: Request) {
   const conv = rows[0];
   if (!conv) return apiError(404, "not_found", "Conversación no encontrada");
 
+  if (!conv.isTest && !conv.handoffAt && hasEvolutionQaScope()) {
+    const gate = await inspectEvolutionAiGate(organizationId, { requireConnected: true, conversationId: conv.id });
+    if (!gate.allowed) return apiError(409, "ai_paused", gate.message);
+  }
   if (!conv.handoffAt) {
     await db
       .update(schema.conversation)
